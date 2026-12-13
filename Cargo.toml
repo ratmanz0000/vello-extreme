@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "vello-extreme"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Experimental spatial caching and curve LOD for Vello Hybrid map renderers"
+repository = "https://github.com/ratmanz0000/vello-extreme"
+
+[dependencies]
+vello_hybrid = { version = "=0.2.0", default-features = false, features = ["wgpu", "std"] }
+vello_common = { version = "=0.2.0", default-features = false, features = ["std"] }
+wgpu = { version = "29", default-features = false, features = ["std", "wgsl"] }
+
+[dev-dependencies]
+pollster = "0.4"
+wgpu = { version = "29", default-features = false, features = ["vulkan"] }
+
+[profile.release.package.naga]
+opt-level = 1
+[profile.release.package.ash]
+opt-level = 1
