@@ -35,6 +35,9 @@ fn score(area: Rect, damage: Option<Rect>) -> u64 {
     (area.area() - lost) as u64
 }
 impl Anchors {
+    pub fn current(&self) -> Option<&Texture> {
+        self.list.last().map(|a| &a.tex)
+    }
     pub fn new(cap: usize) -> Self {
         Self {
             list: Vec::new(),

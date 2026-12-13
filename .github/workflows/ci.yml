@@ -13,5 +13,9 @@ jobs:
       - name: Check Vulkan rendering with Mesa
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers
+          sudo apt-get install -y mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri xvfb xauth
           cargo +1.97.0 test --locked --release --test vulkan -- --ignored --test-threads=1
+      - name: Check OpenGL rendering with Mesa
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a cargo +1.97.0 test --locked --release --test opengl -- --ignored --test-threads=1

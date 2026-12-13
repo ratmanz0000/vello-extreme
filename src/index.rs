@@ -136,6 +136,29 @@ impl<'a> Index<'a> {
             blocks,
         }
     }
+    /// Query the local camera and dimensions supplied to a render callback.
+    /// Includes a two-pixel antialias guard. Set y_up for inverted world Y.
+    /// Keep the final per-command bounds check and paint in returned order.
+    pub fn query_tile(
+        &self,
+        camera: super::Camera,
+        width: u16,
+        height: u16,
+        y_up: bool,
+    ) -> Vec<usize> {
+        if !camera.valid() || width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let super::Camera { x, y, zoom } = camera;
+        let top = (-y - 2.) / zoom;
+        let bottom = (f64::from(height) - y + 2.) / zoom;
+        let (lo, hi) = if y_up { (-bottom, -top) } else { (top, bottom) };
+        let view = Rect::new((-x - 2.) / zoom, lo, (f64::from(width) - x + 2.) / zoom, hi);
+        if !view.is_finite() {
+            return (0..self._source.len()).collect();
+        }
+        self.query(view)
+    }
     /// Caller supplies at least the antialias guard in world units. Stroke padding is indexed.
     pub fn query(&self, view: Rect) -> Vec<usize> {
         if !view.is_finite()
@@ -250,4 +273,23 @@ mod tests {
         assert_eq!(p.elements().len(), 41);
         assert!(p.elements().contains(&cmds[0].path.elements()[1001]));
     }
+}
+
+#[test]
+fn tile_query_flips_y_and_preserves_guard() {
+    let cmds = [-11., 11., 40.].map(|y| {
+        let mut path = BezPath::new();
+        path.move_to((0., y));
+        path.line_to((0.1, y));
+        Cmd::new(path, 0.).unwrap()
+    });
+    let idx = Index::new(&cmds);
+    let camera = super::Camera {
+        zoom: 2.,
+        x: 0.,
+        y: 0.,
+    };
+    assert_eq!(idx.query_tile(camera, 20, 20, false), [1]);
+    assert_eq!(idx.query_tile(camera, 20, 20, true), [0]);
+    assert!(idx.query_tile(camera, 0, 20, false).is_empty());
 }

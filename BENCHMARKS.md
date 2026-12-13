@@ -47,3 +47,16 @@ The baseline was an earlier application-side tile cache. The combined prototype 
 The pan sequence began with a 53 px horizontal and a 37 px vertical move, then ten diagonal moves of (53, 37). The combined prototype reused all required tiles on 64 of 72 pan frames. Median time for the eight frames requiring new tiles was 91.95 ms. Across 19 captured views, 238,164 boundary pixels were checked against direct rendering at the same LOD. The maximum per-channel difference was one 8-bit unit. Preview frames are excluded.
 
 In a separate set of 20 zoom-return cycles, exact returns took a median 0.861 ms (p95 0.921 ms) with retained textures and 13.06 ms with the earlier tile cache. The result depends on a history hit. Drawing an unseen scale took a median 201 ms with retention versus 177 ms with a direct draw in that test. Integrated graphics shares memory, so process and GPU figures should not be summed.
+
+## OpenGL and Vulkan tile queries
+
+Intel UHD Graphics 101.7092 on Windows, OpenGL 4.6 via wgpu GLES and native Vulkan. The same 186,980-command replay used the pipelined tile workers in both variants. Three runs of three passes per variant yielded 108 pans including 72 warm moves and nine exact zoom returns. The indexed callback uses Index::query_tile with y_up enabled before the same final bounds check. Both variants used the default cache budget and one copy of path geometry. Input preparation, index construction, presentation and readback are outside frame timing.
+
+| Backend and callback | Pan median ms | Pan p95 ms | Warm pan p95 ms | Zoom return median ms |
+|---|---:|---:|---:|---:|
+| OpenGL scan | 0.891 | 78.321 | 1.202 | 0.775 |
+| OpenGL indexed | 0.893 | 60.520 | 1.450 | 0.738 |
+| Vulkan scan | 0.787 | 73.112 | 1.565 | 0.629 |
+| Vulkan indexed | 0.767 | 60.475 | 0.934 | 0.628 |
+
+One captured pass per indexed backend matched the archived 0.2.0 Vulkan replay byte for byte across 19 views each. This comparison isolates the callback choice. It does not measure the worker pipeline independently. A separate 20 MiB cache trial caused repeated evictions. The default remains unchanged.

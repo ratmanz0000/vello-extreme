@@ -137,6 +137,8 @@ fn layout(w: u32, h: u32, o: Options) -> Result<(u16, usize, usize), Error> {
 }
 /// Retained map renderer for one device and viewport. Recreate on resize.
 pub struct MapRenderer {
+    neighborhood: Option<(Camera, u16, Camera, Texture)>,
+    spare: u64,
     full: Renderer,
     resources: Resources,
     scene: Scene,
@@ -165,6 +167,10 @@ impl MapRenderer {
         );
         let (w, h) = (width as u16, height as u16);
         Ok(Self {
+            neighborhood: None,
+            spare: o.cache_bytes
+                - 4 * (limit as u64 * (u64::from(side) + 4).pow(2)
+                    + cap as u64 * u64::from(width) * u64::from(height)),
             full,
             resources,
             scene: Scene::new(w, h),
@@ -175,6 +181,7 @@ impl MapRenderer {
         })
     }
     pub fn invalidate(&mut self) {
+        self.neighborhood = None;
         self.tiles.clear();
         self.anchors.clear();
         self.scene.reset();
@@ -182,6 +189,7 @@ impl MapRenderer {
     /// Pass the union of old and new painted bounds, including strokes and effects.
     /// World coordinates must follow screen axis directions before uniform zoom.
     pub fn invalidate_region(&mut self, r: kurbo::Rect) {
+        self.neighborhood = None;
         if !r.is_finite() {
             self.invalidate();
             return;
@@ -220,10 +228,67 @@ impl MapRenderer {
                 &mut d.create_command_encoder(&Default::default()),
                 c,
                 Some(r),
-                true,
+                tiles::Mode::Prepare(0),
                 &draw,
             )
             .map(|v| v.1)
+    }
+    /// Prepare up to two tiles outside a clean retained view in all directions.
+    /// Call only during idle time, stopping on zero or when input resumes.
+    /// This is synchronous CPU work and submits GPU work without touching the target.
+    /// The radius is in pixels and capped at one tile. Returns Budget if the
+    /// surrounding tiles cannot coexist. No history or a dirty view returns zero.
+    pub fn prepare_pan(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+        radius: u16,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<usize, Error> {
+        self.check(t, c)?;
+        if radius == 0
+            || self
+                .neighborhood
+                .as_ref()
+                .is_some_and(|(a, r, _, _)| *a == c && *r >= radius)
+        {
+            return Ok(0);
+        }
+        let Some(r) = self.anchors.select(t, c) else {
+            return Ok(0);
+        };
+        if r.damage.is_some() || r.area.width() != self.w as f64 || r.area.height() != self.h as f64
+        {
+            return Ok(0);
+        }
+        let (_, n) = self.tiles.render(
+            d,
+            q,
+            t,
+            &mut d.create_command_encoder(&Default::default()),
+            c,
+            Some(r),
+            tiles::Mode::Prepare(radius),
+            &draw,
+        )?;
+        // A smaller guard for another pixel phase can use the tile cache
+        // without evicting a larger packed neighborhood.
+        if n == 0
+            && self
+                .neighborhood
+                .as_ref()
+                .is_none_or(|(_, r, _, _)| *r <= radius)
+            && let Some(center) = self.anchors.current()
+        {
+            self.neighborhood = None;
+            self.neighborhood = self
+                .tiles
+                .pack(d, q, center, c, radius, self.spare)
+                .map(|(a, t)| (c, radius, a, t));
+        }
+        Ok(n)
     }
     /// Submit one frame. The callback may run on two persistent workers.
     pub fn render(
@@ -234,23 +299,85 @@ impl MapRenderer {
         c: Camera,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) -> Result<Work, Error> {
+        self.frame(d, q, t, c, Some(draw))?.ok_or(Error::Render)
+    }
+    /// Submit only if every pixel is cached. A miss returns None without
+    /// submitting any commands or changing the target. Schedule prefetch or
+    /// a full render separately before presenting the requested camera.
+    pub fn try_cached(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+    ) -> Result<Option<Work>, Error> {
+        self.frame(d, q, t, c, None::<fn(&mut Scene, u16, u16, Camera)>)
+    }
+    fn frame(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+        draw: Option<impl Fn(&mut Scene, u16, u16, Camera) + Sync>,
+    ) -> Result<Option<Work>, Error> {
         self.check(t, c)?;
         let mut enc = d.create_command_encoder(&Default::default());
+        if let Some((base, _, a, tex)) = &self.neighborhood {
+            let (x, y) = (a.x - c.x, a.y - c.y);
+            if c.zoom == base.zoom
+                && (base.x - c.x).fract() == 0.
+                && (base.y - c.y).fract() == 0.
+                && x.fract() == 0.
+                && y.fract() == 0.
+                && x >= 0.
+                && y >= 0.
+                && x + f64::from(self.w) <= f64::from(tex.width())
+                && y + f64::from(self.h) <= f64::from(tex.height())
+            {
+                let mut src = tex.as_image_copy();
+                src.origin = wgpu::Origin3d {
+                    x: x as u32,
+                    y: y as u32,
+                    z: 0,
+                };
+                enc.copy_texture_to_texture(src, t.as_image_copy(), t.size());
+                q.submit([enc.finish()]);
+                return Ok(Some(Work::Restored));
+            }
+        }
         let work = if let Some(r) = self.anchors.select(t, c) {
             self.anchors.restore(&mut enc, t, c, r);
             let exact = r.area.width() == self.w as f64 && r.area.height() == self.h as f64;
             if exact && r.damage.is_none() {
                 Work::Restored
             } else {
-                let (hits, misses) =
+                let (hits, misses) = if let Some(draw) = draw.as_ref() {
                     self.tiles
-                        .render(d, q, t, &mut enc, c, Some(r), false, &draw)?;
+                        .render(d, q, t, &mut enc, c, Some(r), tiles::Mode::Draw, draw)?
+                } else {
+                    let result = self.tiles.render(
+                        d,
+                        q,
+                        t,
+                        &mut enc,
+                        c,
+                        Some(r),
+                        tiles::Mode::Cached,
+                        &|_, _, _, _| {},
+                    )?;
+                    if result.1 > 0 {
+                        return Ok(None);
+                    }
+                    result
+                };
                 if exact {
                     self.anchors.store(d, &mut enc, t, c);
                 }
                 Work::Tiles { hits, misses }
             }
         } else {
+            let Some(draw) = draw else { return Ok(None) };
             self.scene.reset();
             draw(&mut self.scene, self.w, self.h, c);
             self.full
@@ -272,7 +399,7 @@ impl MapRenderer {
             Work::Full
         };
         q.submit([enc.finish()]);
-        Ok(work)
+        Ok(Some(work))
     }
 }
 fn valid(t: &Texture) -> bool {
