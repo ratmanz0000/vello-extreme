@@ -1,6 +1,32 @@
 # Vello Extreme · 0.2.0E
 
-Experimental Rust extensions for interactive vector maps using [Vello Hybrid](https://github.com/linebender/vello/tree/7073a85d61ee099d1d3595651ddf92302b074348/sparse_strips/vello_hybrid) 0.2.0 and wgpu 29. This independent project ships a library. The application, maps and upstream renderer sources are excluded. E stands for Extreme and identifies this extension's display version. Cargo uses 0.2.0.
+**Vello Extreme is an experimental Rust rendering engine for large vector maps, built on [Vello Hybrid](https://github.com/linebender/vello/tree/7073a85d61ee099d1d3595651ddf92302b074348/sparse_strips/vello_hybrid).** Its main task is deciding which parts of a map need drawing when the camera moves. It can reuse finished GPU pixels, prepare neighboring tiles during idle time and select geometry at the scale of the current view.
+
+This repository distributes a standalone Rust library. The host owns the map, window and event loop. The [Vello authors](https://github.com/linebender/vello/graphs/contributors) provide the rasterizer. Vello Extreme has its own codebase and release cycle. The E in 0.2.0E stands for Extreme. The Cargo package version is 0.2.0.
+
+[Architecture](#what-we-built-around-vello) · [Integration](#use) · [Measurements](BENCHMARKS.md) · [Authors and licenses](#authors-and-licenses)
+
+## What we built around Vello
+
+The comparison below uses the **Hybrid** renderer in the [Linebender Vello repository](https://github.com/linebender/vello), specifically [the revision shipped as vello_hybrid 0.2.0](https://github.com/linebender/vello/tree/7073a85d61ee099d1d3595651ddf92302b074348/sparse_strips). The [manifest](Cargo.toml) uses the published `vello_hybrid` and `vello_common` crates unchanged with wgpu 29. There are no patches to the upstream source tree. The separate compute-based `vello` renderer and `vello_cpu` are outside this comparison.
+
+| Stage | What Vello Extreme adds | Where to inspect it |
+|---|---|---|
+| Map selection | Two grids, 64 × 64 and 8 × 8, index painted bounds. Bit masks merge candidate sets without changing paint order. A local camera query accounts for a two-pixel margin and either Y-axis direction. | [Index and tile queries](src/index.rs) |
+| Long open strokes | Bounding boxes for blocks of 32 segments accelerate clipping of eligible long polylines. The fallback checks Bézier control hulls against the expanded viewport. Four neighboring segments on either side protect joins. | [Block selection](src/index.rs) and [stroke clipping](src/clip.rs) |
+| Detail at different scales | Optional, precomputed centerline approximations at three scale limits. A chord replaces a run only if its control points stay within the error bound and progress along the chord without folding back. | [Curve detail](src/lod.rs) |
+| Camera history | Keep several full views. Rank matching views by the number of reusable pixels after edits. Preserve the fractional pixel origin to avoid a silent change in antialiasing. | [View selection and damage](src/anchors.rs) |
+| Incremental rendering | Split uncovered regions into map tiles. Prepare missing scenes on persistent workers, submit them from the caller thread and keep their RGBA textures. Protect active tiles from eviction. | [Tile cache and worker pipeline](src/tiles.rs) |
+| Navigation | Predict a bounded camera step or prepare tiles in every direction. A completed neighborhood can be packed into one texture so a covered pan needs one GPU copy. A cache-only request leaves the target untouched on a miss. | [MapRenderer](src/lib.rs) and [texture packing](src/tiles.rs) |
+| Continuous zoom | Optional retained scale levels and bilinear previews let a host display a temporary image while an exact view is pending. | [Preview and zoom pyramid](src/levels.rs) |
+
+### What remains upstream
+
+The [Hybrid Scene](https://docs.rs/vello_hybrid/0.2.0/vello_hybrid/struct.Scene.html) still processes the submitted paths on the CPU. The upstream [stroke and fill implementation](https://docs.rs/vello_hybrid/0.2.0/src/vello_hybrid/scene.rs.html) generates sparse strips. Hybrid's GPU renderer and shaders still handle drawing, coverage, blending and compositing. The original path rasterization algorithms, shader code, paint model and graphics drivers are unchanged.
+
+**Map tiles and sparse strips serve different purposes.** A map tile stores finished RGBA pixels for reuse across frames. Sparse strips are an internal representation used by Vello to rasterize geometry. On a tile miss, Vello Extreme asks the host for that tile's scene and passes it to Hybrid. On a complete hit, it can skip path processing and rasterization altogether.
+
+The host decides whether to use the spatial index, stroke clipping and level-of-detail helpers. A callback that scans every command will still scan the entire map on each miss. The renderer does not infer edits or automatically simplify arbitrary artwork.
 
 ## What changes
 
@@ -37,7 +63,7 @@ fn frame(renderer: &mut MapRenderer, device: &wgpu::Device, queue: &wgpu::Queue,
 }
 ```
 
-Create the renderer once with `MapRenderer::new(device, target)?`. See [the Vulkan test](tests/vulkan.rs) for full setup and pixel checks. The draw callback must be deterministic, use the supplied local camera and handle different surface sizes. It can run on two worker threads. GPU completion is asynchronous.
+Create the renderer once with `MapRenderer::new(device, target)?`. See the [shared setup and pixel checks](tests/common/mod.rs) used by the [Vulkan](tests/vulkan.rs) and [OpenGL](tests/opengl.rs) tests. The draw callback must be deterministic, use the supplied local camera and handle different surface sizes. It can run on two worker threads. GPU completion is asynchronous.
 
 ## Geometry and caching
 
@@ -66,8 +92,23 @@ cargo test --locked --release --test vulkan --test opengl -- --ignored --test-th
 
 [Benchmark notes](BENCHMARKS.md) cover the public benchmark and the separate map tests. No application frame-rate guarantee is implied.
 
-## Credits
+## Research directions
 
-Thanks to the [Vello authors and contributors](https://github.com/linebender/vello/graphs/contributors), [Linebender](https://linebender.org/), [Kurbo contributors](https://github.com/linebender/kurbo/graphs/contributors) and [wgpu contributors](https://github.com/gfx-rs/wgpu/graphs/contributors). This project is independently maintained and has no upstream endorsement. Dependencies retain their own licenses. Development and testing used AI assistance.
+These are experiments to evaluate. The current release does not implement the papers below.
 
-[MIT license](LICENSE) for the extension code.
+| Question | Proposed comparison | Research |
+|---|---|---|
+| Can we prepare fewer unused tiles? | Compare the current symmetric neighborhood with a rectangle biased toward recent camera velocity. Limit preparation by measured tile cost. Include stops, reversals and unexpected zooms. | [Sun, Xie and Yu, RmdnCache](https://doi.org/10.1109/TVCG.2024.3410091) studies view prediction in 3D. [HyDRA, 2026](https://arxiv.org/abs/2605.08908) explores deadlines and reuse in accelerator caches. Both require adaptation to 2D navigation. |
+| Can long roads use fewer vertices at the same tolerance? | Compare the current chord test with global polyline simplification on open polylines. Check preprocessing cost, vertex count, joins and rendered pixels. | [Abdullahad and Storandt, SEA 2026](https://doi.org/10.4230/LIPIcs.SEA.2026.1) study simplification under the Fréchet distance. Their metric differs from our centerline test. |
+| Can repeated symbols stay sharp at unseen scales? | Test analytic coverage on simple quadratic glyph outlines. Compare against Hybrid across scale, transparency and fill rules. This would require a separate rendering path. | [Matt DesLauriers, Windfoil, 2026 preprint](https://arxiv.org/abs/2610.02468) derives closed-form coverage for quadratic contours. |
+
+Measure preparation time separately from visible frame time. Report cold misses, warm p95, memory, tile boundaries and alpha. Results from other renderers do not establish a speedup here.
+
+## Authors and licenses
+
+- [ratmanz0000](https://github.com/ratmanz0000) and the [Vello Extreme contributors](https://github.com/ratmanz0000/vello-extreme/graphs/contributors) maintain this library under the [MIT license](LICENSE).
+- [The Vello authors and contributors](https://github.com/linebender/vello/graphs/contributors) and the [Linebender community](https://linebender.org/) created and maintain Vello. The upstream [Vello Hybrid crate](https://crates.io/crates/vello_hybrid/0.2.0) is available under Apache-2.0 or MIT.
+- [Kurbo contributors](https://github.com/linebender/kurbo/graphs/contributors) provide the curve and geometry primitives. [Peniko contributors](https://github.com/linebender/peniko/graphs/contributors) provide paint and styling types.
+- [wgpu contributors](https://github.com/gfx-rs/wgpu/graphs/contributors) maintain the graphics abstraction. [Rayon contributors](https://github.com/rayon-rs/rayon/graphs/contributors) provide the parallel worker infrastructure.
+
+This project is independently maintained and has no upstream endorsement. Each dependency retains its own license. Development and testing used AI assistance.
