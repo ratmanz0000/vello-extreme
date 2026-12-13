@@ -1,37 +1,38 @@
+use crate::{Camera, kurbo::Rect};
 use wgpu::{
-    Device, Extent3d, Origin3d, Queue, Texture, TextureDescriptor, TextureDimension, TextureUsages,
+    CommandEncoder, Device, Extent3d, Origin3d, Texture, TextureDescriptor, TextureDimension,
+    TextureUsages,
 };
 struct Entry {
-    z: f64,
-    x: f64,
-    y: f64,
+    camera: Camera,
     tex: Texture,
+    dirty: Option<Rect>,
 }
 pub struct Anchors {
     list: Vec<Entry>,
     cap: usize,
 }
-fn blit(device: &Device, q: &Queue, a: &Texture, b: &Texture, dx: i64, dy: i64) {
-    let mut e = device.create_command_encoder(&Default::default());
-    let mut src = a.as_image_copy();
-    let mut dst = b.as_image_copy();
-    let origin = |x: i64, y: i64| Origin3d {
-        x: x.max(0) as u32,
-        y: y.max(0) as u32,
-        z: 0,
-    };
-    src.origin = origin(-dx, -dy);
-    dst.origin = origin(dx, dy);
-    e.copy_texture_to_texture(
-        src,
-        dst,
-        Extent3d {
-            width: a.width() - dx.unsigned_abs() as u32,
-            height: a.height() - dy.unsigned_abs() as u32,
-            depth_or_array_layers: 1,
-        },
-    );
-    q.submit([e.finish()]);
+#[derive(Clone, Copy)]
+pub struct Region {
+    pub area: Rect,
+    pub damage: Option<Rect>,
+}
+
+fn overlap(a: Camera, b: Camera, w: f64, h: f64) -> Option<Rect> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    if a.zoom != b.zoom || dx.fract() != 0. || dy.fract() != 0. || dx.abs() >= w || dy.abs() >= h {
+        return None;
+    }
+    Some(Rect::new(
+        dx.max(0.),
+        dy.max(0.),
+        (w + dx).min(w),
+        (h + dy).min(h),
+    ))
+}
+fn score(area: Rect, damage: Option<Rect>) -> u64 {
+    let lost = damage.map_or(0., |r| r.intersect(area).area());
+    (area.area() - lost) as u64
 }
 impl Anchors {
     pub fn new(cap: usize) -> Self {
@@ -40,43 +41,75 @@ impl Anchors {
             cap,
         }
     }
-    pub fn select(
-        &mut self,
-        b: &Texture,
-        z: f64,
-        x: f64,
-        y: f64,
-        overlap: bool,
-    ) -> Option<(i64, i64, i64, i64)> {
-        let (w, h) = (b.width() as i64, b.height() as i64);
-        let i = self.list.iter().rposition(|a| {
-            a.z == z
-                && (x - a.x).fract() == 0.
-                && (y - a.y).fract() == 0.
-                && (overlap || (a.x == x && a.y == y))
-        })?;
-        let a = &self.list[i];
-        let (dx, dy) = ((x - a.x) as i64, (y - a.y) as i64);
-        if dx.abs() >= w || dy.abs() >= h {
-            return None;
+    pub fn clear(&mut self) {
+        self.list.clear()
+    }
+    pub fn damage(&mut self, world: Rect) {
+        for a in &mut self.list {
+            let r = a.camera.project(world).intersect(Rect::new(
+                0.,
+                0.,
+                a.tex.width() as f64,
+                a.tex.height() as f64,
+            ));
+            if r.area() > 0. {
+                a.dirty = Some(a.dirty.map_or(r, |old| old.union(r)));
+            }
         }
+    }
+    pub fn select(&mut self, t: &Texture, b: Camera) -> Option<Region> {
+        let (i, r) = self
+            .list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let area = overlap(a.camera, b, t.width().into(), t.height().into())?;
+                let damage = a
+                    .dirty
+                    .map(|d| d + crate::kurbo::Vec2::new(b.x - a.camera.x, b.y - a.camera.y));
+                Some((i, Region { area, damage }))
+            })
+            .max_by_key(|(_, r)| score(r.area, r.damage))?;
         let v = self.list.remove(i);
         self.list.push(v);
-        Some((dx.max(0), dy.max(0), (dx + w).min(w), (dy + h).min(h)))
+        Some(r)
     }
-    pub fn restore(&self, d: &Device, q: &Queue, t: &Texture, x: f64, y: f64) {
-        let a = self.list.last().unwrap();
-        blit(d, q, &a.tex, t, (x - a.x) as i64, (y - a.y) as i64)
+    pub fn restore(&self, e: &mut CommandEncoder, t: &Texture, c: Camera, r: Region) {
+        if let Some(a) = self.list.last() {
+            let mut src = a.tex.as_image_copy();
+            let mut dst = t.as_image_copy();
+            src.origin = Origin3d {
+                x: (a.camera.x - c.x).max(0.) as u32,
+                y: (a.camera.y - c.y).max(0.) as u32,
+                z: 0,
+            };
+            dst.origin = Origin3d {
+                x: r.area.x0 as u32,
+                y: r.area.y0 as u32,
+                z: 0,
+            };
+            e.copy_texture_to_texture(
+                src,
+                dst,
+                Extent3d {
+                    width: r.area.width() as u32,
+                    height: r.area.height() as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
-    pub fn store(&mut self, d: &Device, q: &Queue, t: &Texture, z: f64, x: f64, y: f64) {
+    pub fn store(&mut self, d: &Device, e: &mut CommandEncoder, t: &Texture, c: Camera) {
         if self.cap == 0 {
             return;
         }
-        let tex = if self.list.len() == self.cap {
+        let tex = if let Some(i) = self.list.iter().position(|v| v.camera == c) {
+            self.list.remove(i).tex
+        } else if self.list.len() == self.cap {
             self.list.remove(0).tex
         } else {
             d.create_texture(&TextureDescriptor {
-                label: Some("phase anchor"),
+                label: Some("Camera anchor"),
                 size: t.size(),
                 mip_level_count: 1,
                 sample_count: 1,
@@ -86,7 +119,28 @@ impl Anchors {
                 view_formats: &[],
             })
         };
-        blit(d, q, t, &tex, 0, 0);
-        self.list.push(Entry { z, x, y, tex })
+        e.copy_texture_to_texture(t.as_image_copy(), tex.as_image_copy(), t.size());
+        self.list.push(Entry {
+            camera: c,
+            dirty: None,
+            tex,
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_beats_near_and_far() {
+        let view = Camera {
+            zoom: 1.,
+            x: 0.,
+            y: 0.,
+        };
+        let s = |x| overlap(Camera { x, ..view }, view, 100., 80.).map(|r| score(r, None));
+        assert_eq!(s(0.), Some(8000));
+        assert_eq!(s(9.), Some(7280));
+        assert_eq!(s(-200.), None);
+        assert_eq!(s(0.25), None);
     }
 }

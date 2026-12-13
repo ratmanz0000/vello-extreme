@@ -8,7 +8,7 @@ mod levels;
 mod lod;
 mod tiles;
 pub use index::Index;
-pub use levels::{Cache as SceneCache, Preview};
+pub use levels::{Cache as SceneCache, Preview, ZoomPyramid};
 pub use lod::Lod;
 pub use vello_common::{kurbo, peniko};
 pub use vello_hybrid::Scene;
@@ -48,7 +48,7 @@ impl Cmd {
 }
 
 /// Pixel coordinates of the world origin. Zoom is pixels per world unit.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub zoom: f64,
     pub x: f64,
@@ -66,10 +66,76 @@ pub enum Error {
     InvalidCamera,
     InvalidTarget,
     Render,
+    Budget,
 }
-/// A renderer for one immutable scene and fixed viewport.
-/// Recreate on resize or device changes. Call invalidate after any scene change.
-/// Supports single-sampled, linear RGBA8 textures with COPY_SRC, COPY_DST and RENDER_ATTACHMENT.
+
+impl Camera {
+    fn valid(self) -> bool {
+        self.zoom.is_finite() && self.zoom > 0. && self.x.abs() <= 1e12 && self.y.abs() <= 1e12
+    }
+    fn project(self, r: kurbo::Rect) -> kurbo::Rect {
+        kurbo::Rect::new(
+            self.x + self.zoom * r.x0,
+            self.y + self.zoom * r.y0,
+            self.x + self.zoom * r.x1,
+            self.y + self.zoom * r.y1,
+        )
+        .inflate(2., 2.)
+    }
+    /// One constant-velocity step, bounded to a quarter viewport per axis.
+    pub fn predict(self, previous: Self, width: u32, height: u32) -> Option<Self> {
+        if self.zoom != previous.zoom || !self.valid() || !previous.valid() {
+            return None;
+        }
+        let step = |v: f64, w: u32| {
+            v.round()
+                .clamp(-(w as f64 / 4.).floor(), (w as f64 / 4.).floor())
+        };
+        Some(Self {
+            x: self.x + step(self.x - previous.x, width),
+            y: self.y + step(self.y - previous.y, height),
+            ..self
+        })
+    }
+}
+/// Texture payload budget. Excludes device overhead and transient Vello buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub cache_bytes: u64,
+    pub anchors: usize,
+    pub workers: usize,
+    /// Estimated visible draw count. Zero keeps the default 384 px grid.
+    pub visible_commands: usize,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            cache_bytes: 128 << 20,
+            anchors: 3,
+            workers: 2,
+            visible_commands: 0,
+        }
+    }
+}
+fn layout(w: u32, h: u32, o: Options) -> Result<(u16, usize, usize), Error> {
+    let pixels = u64::from(w) * u64::from(h);
+    let density = (o.visible_commands as u64).saturating_mul(1_000_000) / pixels.max(1);
+    let side = match density {
+        0 => 384,
+        1..=4096 => 512,
+        4097..=65535 => 384,
+        _ => 256,
+    };
+    let bytes = 4 * u64::from(side + 4).pow(2);
+    let needed = u64::from(w.div_ceil(side) + 1) * u64::from(h.div_ceil(side) + 1);
+    if o.cache_bytes < needed * bytes + 4 * pixels || o.anchors == 0 {
+        return Err(Error::Budget);
+    }
+    let cap = ((o.cache_bytes - needed * bytes) / (4 * pixels)).min(o.anchors as u64) as usize;
+    let tiles = ((o.cache_bytes - 4 * pixels * cap as u64) / bytes).min(needed.max(32)) as usize;
+    Ok((side as u16, tiles, cap))
+}
+/// Retained map renderer for one device and viewport. Recreate on resize.
 pub struct MapRenderer {
     full: Renderer,
     resources: Resources,
@@ -80,109 +146,132 @@ pub struct MapRenderer {
     h: u16,
 }
 impl MapRenderer {
-    pub fn new(device: &Device, target: &Texture) -> Result<Self, Error> {
-        let width = target.width();
-        let height = target.height();
-        if !valid(target) || width > u16::MAX.into() || height > u16::MAX.into() {
+    pub fn new(d: &Device, t: &Texture) -> Result<Self, Error> {
+        Self::with_options(d, t, Options::default())
+    }
+    pub fn with_options(d: &Device, t: &Texture, o: Options) -> Result<Self, Error> {
+        let (width, height) = (t.width(), t.height());
+        if !valid(t) || width > 65535 || height > 65535 {
             return Err(Error::InvalidTarget);
         }
+        let (side, limit, cap) = layout(width, height, o)?;
         let (full, resources) = Renderer::new(
-            device,
+            d,
             &RenderTargetConfig {
                 width,
                 height,
-                format: target.format(),
+                format: t.format(),
             },
         );
         let (w, h) = (width as u16, height as u16);
-        let limit =
-            32.max((width.div_ceil(384) as usize + 1) * (height.div_ceil(384) as usize + 1));
         Ok(Self {
             full,
             resources,
             scene: Scene::new(w, h),
-            tiles: tiles::Cache::new(device, target.format(), 384, limit),
-            anchors: anchors::Anchors::new(3),
+            tiles: tiles::Cache::new(d, t, side, limit, o.workers.min(2)),
+            anchors: anchors::Anchors::new(cap),
             w,
             h,
         })
     }
-    /// Discard retained images and prepared geometry.
     pub fn invalidate(&mut self) {
         self.tiles.clear();
-        self.anchors = anchors::Anchors::new(3);
+        self.anchors.clear();
         self.scene.reset();
     }
-    /// Submit an exact frame. The callback receives an empty scene, pixel dimensions,
-    /// and a camera local to that surface. It may be called from two workers.
-    /// Use solid vector paints without external textures or filters crossing tile edges.
-    /// Commands execute asynchronously. Poll your device to measure completion.
+    /// Pass the union of old and new painted bounds, including strokes and effects.
+    /// World coordinates must follow screen axis directions before uniform zoom.
+    pub fn invalidate_region(&mut self, r: kurbo::Rect) {
+        if !r.is_finite() {
+            self.invalidate();
+            return;
+        }
+        let r = r.abs();
+        self.tiles.damage(r);
+        self.anchors.damage(r)
+    }
+    fn check(&self, t: &Texture, c: Camera) -> Result<(), Error> {
+        if !valid(t) || t.width() != self.w as u32 || t.height() != self.h as u32 {
+            return Err(Error::InvalidTarget);
+        }
+        if !c.valid() {
+            return Err(Error::InvalidCamera);
+        }
+        Ok(())
+    }
+    /// Schedule at most two predicted tiles during idle time. Does not overwrite the target.
+    pub fn prefetch(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<usize, Error> {
+        self.check(t, c)?;
+        let Some(r) = self.anchors.select(t, c) else {
+            return Ok(0);
+        };
+        self.tiles
+            .render(
+                d,
+                q,
+                t,
+                &mut d.create_command_encoder(&Default::default()),
+                c,
+                Some(r),
+                true,
+                &draw,
+            )
+            .map(|v| v.1)
+    }
+    /// Submit one frame. The callback may run on two persistent workers.
     pub fn render(
         &mut self,
         d: &Device,
         q: &Queue,
-        target: &Texture,
-        camera: Camera,
+        t: &Texture,
+        c: Camera,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) -> Result<Work, Error> {
-        if !valid(target) || target.width() != self.w as u32 || target.height() != self.h as u32 {
-            return Err(Error::InvalidTarget);
-        }
-        let Camera { zoom: z, x, y } = camera;
-        if !z.is_finite()
-            || z <= 0.
-            || !x.is_finite()
-            || !y.is_finite()
-            || x.abs() > 1e12
-            || y.abs() > 1e12
-        {
-            return Err(Error::InvalidCamera);
-        }
-        let Some(rect) = self.anchors.select(target, z, x, y, true) else {
+        self.check(t, c)?;
+        let mut enc = d.create_command_encoder(&Default::default());
+        let work = if let Some(r) = self.anchors.select(t, c) {
+            self.anchors.restore(&mut enc, t, c, r);
+            let exact = r.area.width() == self.w as f64 && r.area.height() == self.h as f64;
+            if exact && r.damage.is_none() {
+                Work::Restored
+            } else {
+                let (hits, misses) =
+                    self.tiles
+                        .render(d, q, t, &mut enc, c, Some(r), false, &draw)?;
+                if exact {
+                    self.anchors.store(d, &mut enc, t, c);
+                }
+                Work::Tiles { hits, misses }
+            }
+        } else {
             self.scene.reset();
-            draw(&mut self.scene, self.w, self.h, camera);
-            let mut encoder = d.create_command_encoder(&Default::default());
+            draw(&mut self.scene, self.w, self.h, c);
             self.full
                 .render(
                     &self.scene,
                     &mut self.resources,
                     d,
                     q,
-                    &mut encoder,
+                    &mut enc,
                     &RenderSize {
                         width: self.w.into(),
                         height: self.h.into(),
                     },
-                    &target.create_view(&Default::default()),
+                    &t.create_view(&Default::default()),
                     &TextureBindings::new(),
                 )
                 .map_err(|_| Error::Render)?;
-            q.submit([encoder.finish()]);
-            self.anchors.store(d, q, target, z, x, y);
-            return Ok(Work::Full);
+            self.anchors.store(d, &mut enc, t, c);
+            Work::Full
         };
-        let work = if rect == (0, 0, self.w.into(), self.h.into()) {
-            Work::Restored
-        } else {
-            let (hits, misses) = self
-                .tiles
-                .render_masked(d, q, target, z, x, y, Some(rect), |scene, w, h, tx, ty| {
-                    scene.reset();
-                    draw(
-                        scene,
-                        w,
-                        h,
-                        Camera {
-                            zoom: z,
-                            x: tx,
-                            y: ty,
-                        },
-                    )
-                })
-                .map_err(|_| Error::Render)?;
-            Work::Tiles { hits, misses }
-        };
-        self.anchors.restore(d, q, target, x, y);
+        q.submit([enc.finish()]);
         Ok(work)
     }
 }
@@ -195,4 +284,50 @@ fn valid(t: &Texture) -> bool {
         && t.usage().contains(
             TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
         )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn budget_and_density() {
+        let opts = Options::default();
+        assert_eq!(
+            layout(
+                3840,
+                2160,
+                Options {
+                    cache_bytes: 1024,
+                    ..opts
+                }
+            ),
+            Err(Error::Budget)
+        );
+        for visible_commands in [0, 5, 20_000, 1_000_000] {
+            for (w, h) in [(100, 100), (1379, 658), (3840, 2160)] {
+                let (side, n, k) = layout(
+                    w,
+                    h,
+                    Options {
+                        visible_commands,
+                        ..opts
+                    },
+                )
+                .unwrap();
+                let bytes =
+                    4 * (n as u64 * (u64::from(side) + 4).pow(2) + k as u64 * w as u64 * h as u64);
+                assert!(bytes <= opts.cache_bytes);
+            }
+        }
+    }
+    #[test]
+    fn prediction_stays_on_the_same_pixel_phase() {
+        let c = Camera {
+            zoom: 1.,
+            x: 100.25,
+            y: 70.5,
+        };
+        let p = c.predict(Camera { x: 0., y: 60., ..c }, 100, 100).unwrap();
+        assert_eq!((p.x, p.y), (125.25, 81.5));
+        assert!(c.predict(Camera { zoom: 2., ..c }, 100, 100).is_none());
+    }
 }

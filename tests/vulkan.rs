@@ -89,3 +89,74 @@ fn tile_edges_returns_and_edits() {
     r.render(&d, &q, &t, pan, |_, _, _, _| {}).unwrap();
     assert!(snapshot(&d, &q, &t).iter().all(|&v| v == 0));
 }
+#[test]
+#[ignore = "Requires Vulkan"]
+fn damage_and_prediction_match_a_full_redraw() {
+    let a = pollster::block_on(Instance::default().request_adapter(&Default::default())).unwrap();
+    let (d, q) = pollster::block_on(a.request_device(&Default::default())).unwrap();
+    let t = d.create_texture(&TextureDescriptor {
+        label: None,
+        size: Extent3d {
+            width: 1152,
+            height: 768,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let mut r = MapRenderer::new(&d, &t).unwrap();
+    let c = Camera {
+        zoom: 1.,
+        x: 0.,
+        y: 0.,
+    };
+    for x in [0., 2000., 4000.] {
+        assert_eq!(
+            r.render(&d, &q, &t, Camera { x, ..c }, draw),
+            Ok(Work::Full)
+        );
+    }
+    assert_eq!(r.render(&d, &q, &t, c, draw), Ok(Work::Restored));
+    let frame = snapshot(&d, &q, &t);
+    let mut pyramid = vello_extreme::ZoomPyramid::new(2);
+    pyramid.remember(&d, &q, &t, c);
+    assert!(pyramid.show(&d, &q, &t, Camera { zoom: 1.5, ..c }));
+    let preview = snapshot(&d, &q, &t);
+    assert_ne!(frame, preview);
+    assert_eq!(preview[4 * (1152 * 70 + 60) + 3], 192);
+    assert!(!pyramid.show(&d, &q, &t, Camera { zoom: 0.75, ..c }));
+    pyramid.clear();
+    assert!(!pyramid.show(&d, &q, &t, Camera { zoom: 1.5, ..c }));
+    r.render(&d, &q, &t, c, draw).unwrap();
+    let pan = Camera { x: 53., ..c };
+    assert_eq!(r.prefetch(&d, &q, &t, pan, draw), Ok(2));
+    assert!(frame == snapshot(&d, &q, &t));
+    assert_eq!(
+        r.render(&d, &q, &t, pan, draw),
+        Ok(Work::Tiles { hits: 2, misses: 0 })
+    );
+    let edited = |s: &mut Scene, w, h, v: Camera| {
+        draw(s, w, h, v);
+        s.set_paint(Color::from_rgba8(12, 55, 88, 100));
+        s.fill_path(&Rect::new(357., 18., 405., 61.).to_path(0.1));
+    };
+    let damage = Rect::new(357., 18., 405., 61.);
+    r.invalidate_region(damage);
+    assert!(matches!(
+        r.render(&d, &q, &t, c, edited),
+        Ok(Work::Tiles { misses: 2, .. })
+    ));
+    let patched = snapshot(&d, &q, &t);
+    assert!(patched != frame);
+    assert_eq!(r.render(&d, &q, &t, c, edited), Ok(Work::Restored));
+    r.invalidate();
+    r.render(&d, &q, &t, c, edited).unwrap();
+    assert!(patched == snapshot(&d, &q, &t));
+    r.invalidate_region(damage);
+    r.render(&d, &q, &t, c, draw).unwrap();
+    assert!(frame == snapshot(&d, &q, &t));
+}

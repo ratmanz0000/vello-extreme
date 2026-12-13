@@ -114,14 +114,14 @@ impl Cache {
 const FILTER: &str = r#"
 @group(0) @binding(0) var src:texture_2d<f32>;
 @group(0) @binding(1) var linear_sampler:sampler;
-@group(0) @binding(2) var<uniform> delta:vec2<f32>;
+@group(0) @binding(2) var<uniform> delta:vec4<f32>;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32>{
     let x=f32((i<<1u)&2u);
     let y=f32(i&2u);
     return vec4<f32>(2.0*x-1.0,2.0*y-1.0,0.0,1.0);
 }
 @fragment fn fs(@builtin(position) pos:vec4<f32>)->@location(0) vec4<f32>{
-    let uv=(pos.xy-delta)/vec2<f32>(textureDimensions(src));
+    let uv=(pos.xy*delta.z+delta.xy)/vec2<f32>(textureDimensions(src));
     return textureSampleLevel(src,linear_sampler,uv,0.0);
 }
 "#;
@@ -182,7 +182,7 @@ impl Preview {
         });
         let delta = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Screen-space shift"),
-            size: 8,
+            size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -244,18 +244,18 @@ impl Preview {
         let Some((pz, px, py)) = self.last else {
             return false;
         };
-        let (dx, dy) = (x - px, y - py);
-        if pz != z
-            || dx.abs() > 1.
-            || dy.abs() > 1.
-            || (dx == dx.round() && dy == dy.round())
-            || target.size() != self.source.size()
-        {
+        let Some((ratio, dx, dy)) =
+            transform((pz, px, py), (z, x, y), target.width(), target.height())
+        else {
+            return false;
+        };
+        if self.source.size() != target.size() || self.source.format() != target.format() {
             return false;
         }
-        let mut b = [0u8; 8];
-        b[..4].copy_from_slice(&(dx as f32).to_le_bytes());
-        b[4..].copy_from_slice(&(dy as f32).to_le_bytes());
+        let mut b = [0u8; 16];
+        for (dst, v) in b.chunks_exact_mut(4).zip([dx, dy, ratio]) {
+            dst.copy_from_slice(&(v as f32).to_le_bytes())
+        }
         queue.write_buffer(&self.delta, 0, &b);
         let mut enc = device.create_command_encoder(&Default::default());
         let view = target.create_view(&Default::default());
@@ -317,4 +317,92 @@ mod tests {
             assert!(c.render(&mut s, 1., i as f64, 0., |_| panic!()));
         }
     }
+}
+
+// Map output pixel centers to the previous image. Never extrapolate a
+// zoomed-out view past its available pixels.
+fn transform(
+    prev: (f64, f64, f64),
+    next: (f64, f64, f64),
+    w: u32,
+    h: u32,
+) -> Option<(f64, f64, f64)> {
+    let (pz, px, py) = prev;
+    let (z, x, y) = next;
+    if ![pz, px, py, z, x, y].iter().all(|v| v.is_finite()) || z <= 0. || pz <= 0. {
+        return None;
+    }
+    let ratio = pz / z;
+    let (dx, dy) = (px - x * ratio, py - y * ratio);
+    if ratio == 1. {
+        if dx.abs() > 1. || dy.abs() > 1. || (dx.fract() == 0. && dy.fract() == 0.) {
+            return None;
+        }
+    } else if !(0.5..1.).contains(&ratio)
+        || dx < 0.
+        || dy < 0.
+        || dx + ratio * w as f64 > w as f64
+        || dy + ratio * h as f64 > h as f64
+    {
+        return None;
+    }
+    Some((ratio, dx, dy))
+}
+/// Bounded zoom history for transient previews. Store only exact frames.
+/// Each entry occupies a full target-sized texture. Clear after edits.
+pub struct ZoomPyramid {
+    levels: Vec<Preview>,
+    capacity: usize,
+}
+impl ZoomPyramid {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            levels: Vec::new(),
+            capacity,
+        }
+    }
+    pub fn clear(&mut self) {
+        self.levels.clear()
+    }
+    pub fn remember(&mut self, d: &Device, q: &Queue, t: &Texture, c: crate::Camera) {
+        if self.capacity == 0 || !c.valid() {
+            return;
+        }
+        self.levels
+            .retain(|p| p.source.size() == t.size() && p.source.format() == t.format());
+        let same = self.levels.iter().position(|p| {
+            p.last
+                .is_some_and(|(z, _, _)| z.log2().floor() == c.zoom.log2().floor())
+        });
+        let mut p = if let Some(i) = same {
+            self.levels.remove(i)
+        } else if self.levels.len() == self.capacity {
+            self.levels.remove(0)
+        } else {
+            Preview::new(d, t)
+        };
+        p.remember(d, q, t, c.zoom, c.x, c.y);
+        self.levels.push(p);
+    }
+    /// Use the nearest covering level up to 2x magnification.
+    pub fn show(&self, d: &Device, q: &Queue, t: &Texture, c: crate::Camera) -> bool {
+        self.levels
+            .iter()
+            .filter_map(|p| {
+                let prev = p.last?;
+                let (r, _, _) = transform(prev, (c.zoom, c.x, c.y), t.width(), t.height())?;
+                Some((p, r))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .is_some_and(|(p, _)| p.show(d, q, t, c.zoom, c.x, c.y))
+    }
+}
+#[test]
+fn centered_reprojection() {
+    assert_eq!(
+        transform((1., 100., 50.), (1.25, 100., 50.), 200, 100),
+        Some((0.8, 20., 10.))
+    );
+    assert!(transform((1., 100., 50.), (0.99, 100., 50.), 200, 100).is_none());
+    assert!(transform((1., 100., 50.), (1.2, 400., 50.), 200, 100).is_none());
 }

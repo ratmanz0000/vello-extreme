@@ -1,6 +1,6 @@
-# Vello Extreme · 0.1.0E
+# Vello Extreme · 0.2.0E
 
-Experimental Rust extensions for interactive vector maps using [Vello Hybrid](https://github.com/linebender/vello/tree/7073a85d61ee099d1d3595651ddf92302b074348/sparse_strips/vello_hybrid) 0.2.0 and wgpu 29. This independent project ships a library. The application, maps and upstream renderer sources are excluded. E stands for Extreme and identifies this extension's display version. Cargo uses 0.1.0.
+Experimental Rust extensions for interactive vector maps using [Vello Hybrid](https://github.com/linebender/vello/tree/7073a85d61ee099d1d3595651ddf92302b074348/sparse_strips/vello_hybrid) 0.2.0 and wgpu 29. This independent project ships a library. The application, maps and upstream renderer sources are excluded. E stands for Extreme and identifies this extension's display version. Cargo uses 0.2.0.
 
 ## What changes
 
@@ -10,9 +10,9 @@ Experimental Rust extensions for interactive vector maps using [Vello Hybrid](ht
 | Pan at fixed scale | Rebuild the view | Copy the overlapping part of a retained image and draw exposed tiles |
 | Return to a retained view | Application decides what to retain | Restore the exact texture if the view matches |
 | New zoom or fractional origin | Rebuild the view | Draw a new full view unless a matching anchor exists |
-| Edits | Rebuild the affected scene | Call `invalidate()` before drawing again |
+| Edits | Rebuild the affected scene | Pass painted damage to `invalidate_region`, or clear the full cache |
 
-The comparison is with a full-redraw caller. Vello itself lets applications choose a reuse strategy. This package uses the historical Hybrid API. The newer upstream GPU package has different interfaces.
+The comparison is with a full-redraw caller. Vello itself lets applications choose a reuse strategy. This package uses the historical Hybrid API. The newer [vello_gpu 0.5.0](https://docs.rs/vello_gpu/0.5.0/vello_gpu/) uses wgpu 30, a queue parameter at renderer construction, and RenderTarget and RenderOptions at draw time. It is not a drop-in replacement. This release still targets Hybrid 0.2.0.
 
 ## Use
 
@@ -41,7 +41,11 @@ Create the renderer once with `MapRenderer::new(device, target)?`. See [the Vulk
 
 ## Geometry and caching
 
-- `MapRenderer` keeps three full GPU views. With matching zoom and fractional pixel phase, it translates the overlap by an integer offset. A 384 px grid with 2 px overscan covers the rest. At least 32 native scenes can be retained. Capacity increases for larger viewports. A full texture costs four bytes per pixel before alignment.
+- `MapRenderer` selects the compatible retained view with the largest reusable area. An exact view wins over a more recent, distant view. Integer moves copy the overlap and draw the exposed tiles. The renderer keeps finished RGBA tiles. One submission combines all hit copies. New tiles each need a separate submission because the underlying renderer reuses staged buffers.
+- `MapRenderer::with_options` lets you set a texture payload ceiling (128 MiB by default), the number of full views (up to three by default), and zero to two persistent workers. A value below two selects serial execution. Set `Options::visible_commands` to an estimated count at creation for a density-based grid of 256, 384 or 512 px. Zero selects 384 px. This is a per-viewport choice. Budget accounting includes 2 px guard bands, excludes allocator overhead, temporary buffers, the target and separately constructed helpers. Insufficient space for one view and its worst-case tile set returns `Error::Budget`.
+- For local edits, call `renderer.invalidate_region(old.union(new))` with painted bounds in world coordinates before zoom and translation. Include stroke extent and effects. The library adds 2 px for antialiasing. For a Y-up drawing, negate and reorder Y bounds first. Invalidate each separate preview or scene cache too. Unknown damage requires full invalidation.
+- During idle time, pass the output of `Camera::predict` to `MapRenderer::prefetch`. This extrapolates one step at fixed zoom and prepares at most two missing tiles. It performs CPU work synchronously and submits GPU work without changing the display target. Skip it when the frame budget is exhausted.
+- `ZoomPyramid` retains an optional bounded history of exact source images by zoom octave. It can display continuously scaled, bilinear previews if the requested view fits inside a saved source at up to 2× magnification. It returns false when no source covers the viewport. Only feed it exact frames and replace previews promptly.
 - `Index` uses 64 × 64 and 8 × 8 grids. Bit masks preserve paint order and remove duplicate candidates. Supply a normalized world-space query rectangle with an antialias margin, and check the returned bounds. Stroke padding assumes a miter limit of four.
 - `Lod` tests original Bézier control points against a chord and rejects folds. The convex hull property bounds centerline error to 1/64 px at level limits 0.5, 1 and 2 pixels per world unit. Above 2 it uses the source. Use this only for simple open strokes. The bound does not cover paint, dash phase or joins.
 - `Preview` applies a transient bilinear translation to the previous exact frame. Thin lines can blur. Always replace it with a fresh exact frame. `SceneCache` is a separate CPU scene history. The caller opts into these helpers, the index and LOD independently.
@@ -51,11 +55,12 @@ Use solid vector paints. External textures, mutable resources, filters extending
 ## Tests and measurements
 
 ```sh
+cargo run --locked --release --example pan
 cargo test --workspace --locked --release
 cargo test --locked --release --test vulkan -- --ignored
 ```
 
-[Benchmark notes](BENCHMARKS.md) describe the prototype that preceded this extraction. No application frame-rate guarantee is implied.
+[Benchmark notes](BENCHMARKS.md) cover the public benchmark and the separate map tests. No application frame-rate guarantee is implied.
 
 ## Credits
 
