@@ -132,3 +132,9 @@ Measure preparation time separately from visible frame time. Report cold misses,
 - [wgpu contributors](https://github.com/gfx-rs/wgpu/graphs/contributors) maintain the graphics abstraction. [Rayon contributors](https://github.com/rayon-rs/rayon/graphs/contributors) provide the parallel worker infrastructure.
 
 This project is independently maintained and has no upstream endorsement. Each dependency retains its own license. Development and testing used AI assistance.
+
+### Retained viewport (wgpu 30)
+
+Use `viewport::Viewport` for one immutable scene on one device. Call `render` with the physical size and camera, sample the returned texture on the same queue and treat it as read-only. The renderer owns two output slots. A slot may be overwritten two submissions later. Keep the slot and texture identity together when registering textures with a compositor. A resize replaces the targets but keeps bitmap levels.
+
+The viewport checks exact cameras before using tile and anchor caches. Use `invalidate_region` for the union of old and new vector bounds. Use `invalidate` when replacing a bitmap or changing scene-wide settings. The optional `idle_step` prepares pan coverage and can release speculative data under memory pressure. Use `ImagePyramid` for one source with a fixed filter chain, and `LayerCache` for host snapshots with separate identities. The host supplies the scene, input, pixel decoding, available memory and presentation.

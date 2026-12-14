@@ -7,6 +7,8 @@ mod backend;
 mod color_matrix;
 mod composite;
 #[cfg(feature = "wgpu30")]
+pub mod viewport;
+#[cfg(feature = "wgpu30")]
 pub use color_matrix::{ColorMatrix, MatrixPass};
 pub use composite::composite_over;
 mod clip;

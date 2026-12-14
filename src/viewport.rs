@@ -1,0 +1,419 @@
+//! One immutable scene per viewport. The returned texture is read-only
+//! for the caller and is retained until its slot is used again.
+use crate::{
+    Camera, Error, MapRenderer, Scene, Work,
+    wgpu::{self, Device, Queue, Texture},
+};
+use std::time::Duration;
+
+// Each worker owns an immutable vector scene. Its two output textures
+// alternate, and only a render or resize can overwrite their pixels.
+#[derive(Default)]
+struct OutputViews([Option<Camera>; 2]);
+
+impl OutputViews {
+    fn matches(&self, slot: usize, camera: Camera) -> bool {
+        self.0.get(slot) == Some(&Some(camera))
+    }
+
+    fn rendered(&mut self, slot: usize, camera: Camera) {
+        if let Some(entry) = self.0.get_mut(slot) {
+            *entry = Some(camera);
+        }
+    }
+}
+
+#[test]
+fn exact_return_reuses_only_the_matching_output() {
+    let mut views = OutputViews::default();
+    let a = Camera {
+        zoom: 1.,
+        x: 0.,
+        y: 0.,
+    };
+    let b = Camera { zoom: 2., ..a };
+    assert!(!views.matches(0, a));
+    views.rendered(0, a);
+    views.rendered(1, b);
+    assert!(views.matches(0, a));
+    assert!(!views.matches(0, b));
+    assert!(!views.matches(0, Camera { x: 1., ..a }));
+    views.rendered(0, b);
+    assert!(!views.matches(0, a));
+    assert!(!OutputViews::default().matches(1, b));
+}
+
+/// A texture that can be presented without CPU readback.
+pub struct Presented {
+    pub texture: Texture,
+    pub slot: usize,
+    pub work: Work,
+    /// True when even the GPU copy was avoided.
+    pub reused: bool,
+}
+
+/// Persistent state for a single scene on one device. Changing document,
+/// page or rendering options requires a new viewport or invalidate().
+pub struct Viewport {
+    targets: [Texture; 2],
+    renderer: MapRenderer,
+    outputs: OutputViews,
+    next: usize,
+    anchor: Option<Camera>,
+    idle: Option<(Camera, (f64, f64))>,
+    pressure: bool,
+    images: ImagePyramid,
+}
+
+impl Viewport {
+    pub fn new(device: &Device, width: u32, height: u32) -> Result<Self, Error> {
+        let (targets, renderer) = Self::allocate(device, width, height)?;
+        Ok(Self {
+            targets,
+            renderer,
+            outputs: OutputViews::default(),
+            next: 0,
+            anchor: None,
+            idle: None,
+            pressure: false,
+            images: ImagePyramid::default(),
+        })
+    }
+
+    fn allocate(
+        device: &Device,
+        width: u32,
+        height: u32,
+    ) -> Result<([Texture; 2], MapRenderer), Error> {
+        if width.min(height) == 0
+            || width.max(height)
+                > device
+                    .limits()
+                    .max_texture_dimension_2d
+                    .min(u16::MAX.into())
+        {
+            return Err(Error::InvalidTarget);
+        }
+        crate::layout(width, height, crate::Options::default())?;
+        let targets = Self::make_targets(device, width, height);
+        let renderer = MapRenderer::new(device, targets.first().ok_or(Error::InvalidTarget)?)?;
+        Ok((targets, renderer))
+    }
+
+    fn make_targets(device: &wgpu::Device, width: u32, height: u32) -> [wgpu::Texture; 2] {
+        std::array::from_fn(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Vello Extreme canvas"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        })
+    }
+
+    /// Detach for low-level rendering. Consuming the viewport prevents stale output hits.
+    pub fn into_parts(self) -> (MapRenderer, [Texture; 2]) {
+        (self.renderer, self.targets)
+    }
+
+    /// Transfer the preview mip textures into the completed scene.
+    pub fn images(&mut self) -> &mut ImagePyramid {
+        &mut self.images
+    }
+
+    fn reset_views(&mut self) {
+        self.outputs = OutputViews::default();
+        self.anchor = None;
+        self.idle = None;
+    }
+
+    pub fn invalidate(&mut self) {
+        self.reset_views();
+        self.renderer.invalidate();
+        self.images = ImagePyramid::default();
+    }
+
+    /// Invalidate the affected vectors, retaining independent background mips.
+    pub fn invalidate_region(&mut self, bounds: crate::kurbo::Rect) {
+        self.reset_views();
+        self.renderer.invalidate_region(bounds);
+    }
+
+    pub fn render(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        size: (u32, u32),
+        c: Camera,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<Presented, Error> {
+        if !c.valid() {
+            return Err(Error::InvalidCamera);
+        }
+        if size != (self.renderer.w.into(), self.renderer.h.into()) {
+            (self.targets, self.renderer) = Self::allocate(d, size.0, size.1)?;
+            self.reset_views();
+            self.next = 0;
+        }
+        let slot = self.next;
+        let target = self.targets.get(slot).ok_or(Error::InvalidTarget)?;
+        let reused = self.outputs.matches(slot, c);
+        let work = if reused {
+            Work::Restored
+        } else {
+            // A failed submission must not leave a valid key for a damaged texture.
+            if let Some(entry) = self.outputs.0.get_mut(slot) {
+                *entry = None;
+            }
+            let work = self.renderer.render(d, q, target, c, draw)?;
+            self.outputs.rendered(slot, c);
+            work
+        };
+        if work == Work::Full {
+            self.anchor = Some(c);
+        }
+        self.idle = self
+            .anchor
+            .filter(|a| a.zoom == c.zoom && (a.x - c.x).fract() == 0. && (a.y - c.y).fract() == 0.)
+            .map(|a| (a, (c.x - a.x, c.y - a.y)));
+        self.next ^= 1;
+        Ok(Presented {
+            texture: target.clone(),
+            slot,
+            work,
+            reused,
+        })
+    }
+
+    pub fn idle_delay(&self) -> Option<Duration> {
+        self.idle.map(|_| Duration::from_millis(60))
+    }
+
+    /// Run at most one speculative batch. No speculative job is required to present.
+    pub fn idle_step(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        free: Option<u64>,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) {
+        let Some((base, motion)) = self.idle.take() else {
+            return;
+        };
+        if let Some(free) = free {
+            let pressure = under_pressure(self.pressure, free);
+            if pressure && !self.pressure {
+                self.renderer.compact_idle();
+                self.images.compact();
+            }
+            self.pressure = pressure;
+        }
+        if self.pressure {
+            return;
+        }
+        let Some(t) = self.targets.first() else {
+            return;
+        };
+        let batch = if motion == (0., 0.) {
+            self.renderer.stage_pan(d, q, t, base, 64, draw)
+        } else {
+            self.renderer
+                .prepare_pan_directional(d, q, t, base, 320, motion, draw)
+        };
+        if matches!(batch,Ok(n) if n>0) {
+            self.idle = Some((base, motion));
+        }
+    }
+}
+
+fn under_pressure(previous: bool, free: u64) -> bool {
+    if previous {
+        free < 768 << 20
+    } else {
+        free <= 384 << 20
+    }
+}
+
+#[test]
+fn pressure_recovery_has_hysteresis() {
+    assert!(under_pressure(false, 384 << 20));
+    assert!(under_pressure(true, 600 << 20));
+    assert!(!under_pressure(true, 768 << 20));
+    assert!(!under_pressure(false, 600 << 20));
+}
+
+// A page fit, a detail view and a second fit can use three different mips.
+// Keep the existing two-level policy for large images. The idle pressure
+// handler can still reclaim every image except the one on screen.
+pub fn keep_small_mips(total_pixels: u64) -> bool {
+    total_pixels <= (48 << 20) / 4
+}
+
+#[cfg(test)]
+#[test]
+fn three_map_mips_fit_only_within_the_small_texture_budget() {
+    assert!(keep_small_mips(750 * 750 + 1500 * 1500 + 3000 * 3000));
+    assert!(!keep_small_mips(4096 * 4096 + 2048 * 2048 + 1024 * 1024));
+}
+
+/// Residency belongs to one bitmap source and one device. A key is
+/// (mip level, sharpened). Never share it between changed sources.
+#[derive(Default)]
+pub struct ImagePyramid {
+    entries: Vec<((u32, bool), Texture)>,
+}
+impl ImagePyramid {
+    pub fn get(&mut self, key: (u32, bool)) -> Option<Texture> {
+        let i = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(i);
+        let texture = entry.1.clone();
+        self.entries.push(entry);
+        Some(texture)
+    }
+
+    fn compact(&mut self) {
+        self.entries.drain(..self.entries.len().saturating_sub(1));
+    }
+
+    /// Upload premultiplied RGBA8. Validate before creating or changing textures.
+    pub fn upload(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        key: (u32, bool),
+        size: (u32, u32),
+        pixels: &[u8],
+        matrices: Option<&[crate::ColorMatrix]>,
+    ) -> Option<Texture> {
+        let (width, height) = size;
+        let count = u64::from(width) * u64::from(height);
+        if width.min(height) == 0
+            || width.max(height) > device.limits().max_texture_dimension_2d
+            || count > 16 * 1024 * 1024
+            || pixels.len() as u64 != count * 4
+        {
+            return None;
+        }
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Extreme map base"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            size,
+        );
+        let texture = if let Some(chain) = matrices {
+            crate::MatrixPass::new(device).apply(device, queue, &texture, chain)?
+        } else {
+            texture
+        };
+
+        self.entries.retain(|(k, _)| *k != key);
+        self.entries.push((key, texture.clone()));
+        while self.entries.len() > 3 {
+            self.entries.remove(0);
+        }
+        if self.entries.len() == 3
+            && !keep_small_mips(
+                self.entries
+                    .iter()
+                    .map(|(_, t)| u64::from(t.width()) * u64::from(t.height()))
+                    .sum(),
+            )
+        {
+            self.entries.remove(0);
+        }
+        Some(texture)
+    }
+}
+use std::sync::{Arc, Weak};
+
+type Entry<D, R> = (Weak<D>, Box<R>);
+
+/// The two immutable snapshots can share a revision but never a texture.
+pub struct LayerCache<D, R> {
+    active: Option<Entry<D, R>>,
+    previous: Option<Entry<D, R>>,
+}
+
+impl<D, R> Default for LayerCache<D, R> {
+    fn default() -> Self {
+        Self {
+            active: None,
+            previous: None,
+        }
+    }
+}
+
+impl<D, R: Default> LayerCache<D, R> {
+    pub fn select(
+        &mut self,
+        doc: &Arc<D>,
+        retain: bool,
+        park: impl FnOnce(&mut R) -> bool,
+    ) -> &mut R {
+        if !retain {
+            self.previous = None;
+        }
+        let key = Arc::downgrade(doc);
+        if self.active.as_ref().is_some_and(|(id, _)| !id.ptr_eq(&key)) {
+            let next = self.previous.take().filter(|(id, _)| id.ptr_eq(&key));
+            self.previous = self
+                .active
+                .take()
+                .and_then(|mut entry| (retain && park(&mut entry.1)).then_some(entry));
+            self.active = next;
+        }
+        self.active
+            .get_or_insert_with(|| (key, Box::default()))
+            .1
+            .as_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn return_reuses_only_the_same_snapshot_and_respects_pressure() {
+        let a = Arc::new(1);
+        let b = Arc::new(1);
+        let mut cache = LayerCache::<_, usize>::default();
+        *cache.select(&a, true, |_| true) = 7;
+        assert_eq!(*cache.select(&b, true, |_| true), 0);
+        assert_eq!(*cache.select(&a, true, |_| true), 7);
+        cache.select(&b, false, |_| true);
+        assert_eq!(*cache.select(&a, true, |_| true), 0);
+        *cache.select(&a, true, |_| true) = 9;
+        cache.select(&b, true, |_| false);
+        assert_eq!(*cache.select(&a, true, |_| true), 0);
+    }
+}

@@ -206,3 +206,56 @@ pub fn damage_and_prediction_match_a_full_redraw(backend: Backend) {
     r.render(&d, &q, &t, c, draw).unwrap();
     assert!(frame == snapshot(&d, &q, &t));
 }
+
+#[cfg(feature = "wgpu30")]
+pub fn viewport_returns(backend: Backend) {
+    use vello_extreme::viewport::Viewport;
+    let (d, q) = device(backend);
+    let size = (768, 384);
+    let mut v = Viewport::new(&d, size.0, size.1).unwrap();
+    let a = Camera {
+        zoom: 1.,
+        x: 0.,
+        y: 0.,
+    };
+    let b = Camera { zoom: 2., ..a };
+    let first = v.render(&d, &q, size, a, draw).unwrap();
+    assert!(!first.reused);
+    let rgba = snapshot(&d, &q, &first.texture);
+    assert!(rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+    let second = v.render(&d, &q, size, b, draw).unwrap();
+    assert_ne!(first.slot, second.slot);
+    assert_ne!(rgba, snapshot(&d, &q, &second.texture));
+    v.idle_step(&d, &q, Some(1), draw);
+    let back = v
+        .render(&d, &q, size, a, |_, _, _, _| panic!("unexpected redraw"))
+        .unwrap();
+    assert!(back.reused);
+    assert_eq!(first.texture, back.texture);
+    assert!(rgba == snapshot(&d, &q, &back.texture));
+    let near = Camera {
+        zoom: b.zoom + 1e-9,
+        ..b
+    };
+    assert!(!v.render(&d, &q, size, near, draw).unwrap().reused);
+    v.invalidate_region(Rect::new(20., 20., 30., 30.));
+    assert!(!v.render(&d, &q, size, a, draw).unwrap().reused);
+    let key = (0, false);
+    assert!(
+        v.images()
+            .upload(&d, &q, key, (2, 2), &[0; 3], None)
+            .is_none()
+    );
+    let mip = v
+        .images()
+        .upload(&d, &q, key, (2, 2), &[0; 16], None)
+        .unwrap();
+    assert!(v.images().get((0, true)).is_none());
+    let resized = v.render(&d, &q, (512, 384), a, draw).unwrap();
+    assert!(!resized.reused);
+    assert_eq!(resized.texture.width(), 512);
+    assert_eq!(v.images().get(key), Some(mip));
+    v.invalidate();
+    assert!(v.images().get(key).is_none());
+    assert!(!v.render(&d, &q, (512, 384), a, draw).unwrap().reused);
+}
