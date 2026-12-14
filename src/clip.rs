@@ -1,6 +1,6 @@
 //! Conservative clipping for a single open, solid, undashed stroke.
 //! The caller inflates the world-space viewport for miters and antialiasing.
-use vello_common::kurbo::{BezPath, PathEl, Point, Rect};
+use crate::kurbo::{BezPath, PathEl, Point, Rect};
 
 #[inline]
 fn end(el: PathEl) -> Option<Point> {

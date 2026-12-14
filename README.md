@@ -20,6 +20,15 @@ The comparison below uses the **Hybrid** renderer in the [Linebender Vello repos
 | Navigation | Predict a bounded camera step or prepare tiles in every direction. A completed neighborhood can be packed into one texture so a covered pan needs one GPU copy. A cache-only request leaves the target untouched on a miss. | [MapRenderer](src/lib.rs) and [texture packing](src/tiles.rs) |
 | Continuous zoom | Optional retained scale levels and bilinear previews let a host display a temporary image while an exact view is pending. | [Preview and zoom pyramid](src/levels.rs) |
 
+### Color matrices on wgpu 30
+
+The Windows hardware canvas with `vello-draft` can apply up to eight
+visible inversion, desaturation and channel mixer stages to a supported
+opaque page-sized PNG. The shader runs at the original resolution.
+Reduced levels use the filtered image. Unsupported scenes keep the CPU
+renderer. Set `TRACEDRAW_EXTREME_MATRIX=0` before starting TraceDraw to
+disable this path independently of experimental mixed rendering.
+
 ### What remains upstream
 
 The [Hybrid Scene](https://docs.rs/vello_hybrid/0.2.0/vello_hybrid/struct.Scene.html) still processes the submitted paths on the CPU. The upstream [stroke and fill implementation](https://docs.rs/vello_hybrid/0.2.0/src/vello_hybrid/scene.rs.html) generates sparse strips. Hybrid's GPU renderer and shaders still handle drawing, coverage, blending and compositing. The original path rasterization algorithms, shader code, paint model and graphics drivers are unchanged.
@@ -38,7 +47,9 @@ The host decides whether to use the spatial index, stroke clipping and level-of-
 | New zoom or fractional origin | Rebuild the view | Draw a new full view unless a matching anchor exists |
 | Edits | Rebuild the affected scene | Pass painted damage to `invalidate_region`, or clear the full cache |
 
-The comparison is with a full-redraw caller. Vello itself lets applications choose a reuse strategy. This package uses the historical Hybrid API. The newer [vello_gpu 0.5.0](https://docs.rs/vello_gpu/0.5.0/vello_gpu/) uses wgpu 30, a queue parameter at renderer construction, and RenderTarget and RenderOptions at draw time. It is not a drop-in replacement. This release still targets Hybrid 0.2.0.
+The comparison is with a full-redraw caller. Vello itself lets applications choose a reuse strategy. The default backend uses Hybrid 0.2.0 with wgpu 29. The optional [vello_gpu 0.5.0](https://docs.rs/vello_gpu/0.5.0/vello_gpu/) backend uses wgpu 30. Its adapter creates the renderer when the queue first becomes available. Use `default-features = false, features = ["wgpu30", "vulkan", "gles"]` for that backend. Import GPU types from `vello_extreme::wgpu` to keep the device and queue compatible.
+
+Repeated labels can share a single immutable path through `Cmd::from_shared`. Use `translated_fill` to index a copy at a new position and apply the same translation when drawing. The path remains in local coordinates. Strokes keep page coordinates for clipping.
 
 ## Use
 
@@ -83,6 +94,15 @@ Preparation is opt-in and synchronous. Avoid draining it on the input thread. A 
 Use solid vector paints. External textures, mutable resources, filters extending across tile edges, changing rotation and automatic edit tracking are outside the tested scope. Recreate the renderer on resize, format or device changes. Call `invalidate()` when content, styles or other camera parameters change.
 
 ## Tests and measurements
+
+### Experimental map APIs in this checkout
+
+* Start with `stage_pan` while the camera is stationary. It keeps a small guard in separate tiles. Once two camera positions are known, pass the observed change in screen coordinates to `prepare_pan_directional` with a larger radius. Both calls take the original retained camera as the center. Repeat only while idle. The new guard expands on the exposed sides and can reuse staged tiles. The first pan in the opposite direction may miss. Use `prepare_pan` when the direction is uncertain.
+* `Lod::roads` merges up to four adjacent chords of an open centerline. Each candidate is checked against the original control points at the same tolerance. Use this for draft solid strokes. Keep original geometry for output and editing.
+* `gpu_stroke::expand` accepts an ordered slice of commands and a maximum zoom. It computes subdivision counts, normals and miter offsets in WGSL. It reads the outlines back to the CPU for ordered filling by Hybrid. Use a nonzero fill for each returned outline and the original stroke for unsupported entries. Only use it for simple open solid strokes with butt caps and a miter limit of four. Regenerate after geometry or stroke changes or above the chosen zoom. Initialization, synchronization and readback can outweigh savings. This API is experimental and requires a native compute-capable adapter.
+* `composite_over` combines matching premultiplied RGBA8 surfaces without resampling. It checks both byte lengths before writing.
+
+### Running the checks
 
 ```sh
 cargo run --locked --release --example pan

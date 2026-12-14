@@ -1,7 +1,9 @@
 //! Exact, bounded views per zoom for an immutable scene. The optional
 //! presentation preview never feeds the exact scene cache.
-use vello_hybrid::Scene;
-use wgpu::{Device, Queue, Texture};
+use crate::{
+    Scene,
+    wgpu::{self, Device, Queue, Texture},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Key(u64, u64, u64);

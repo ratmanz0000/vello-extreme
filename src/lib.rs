@@ -2,7 +2,15 @@
 //! See [MapRenderer] for the integrated rendering path.
 #![forbid(unsafe_code)]
 mod anchors;
+mod backend;
+#[cfg(feature = "wgpu30")]
+mod color_matrix;
+mod composite;
+#[cfg(feature = "wgpu30")]
+pub use color_matrix::{ColorMatrix, MatrixPass};
+pub use composite::composite_over;
 mod clip;
+pub mod gpu_stroke;
 mod index;
 mod levels;
 mod lod;
@@ -10,15 +18,37 @@ mod tiles;
 pub use index::Index;
 pub use levels::{Cache as SceneCache, Preview, ZoomPyramid};
 pub use lod::Lod;
+#[cfg(not(feature = "wgpu30"))]
 pub use vello_common::{kurbo, peniko};
+#[cfg(feature = "wgpu30")]
+pub use vello_common30::{kurbo, peniko};
+#[cfg(feature = "wgpu30")]
+pub use vello_gpu::Scene;
+/// Push a Gaussian filter in the scene's current coordinate space.
+/// A successful push must be paired with a single pop_layer.
+#[cfg(feature = "wgpu30")]
+pub fn push_gaussian(scene: &mut Scene, sigma: f32) -> bool {
+    use vello_common30::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return false;
+    }
+    scene.push_filter_layer(Filter::from_primitive(FilterPrimitive::gaussian_blur(
+        sigma,
+        EdgeMode::default(),
+    )));
+    true
+}
+#[cfg(not(feature = "wgpu30"))]
 pub use vello_hybrid::Scene;
-use vello_hybrid::{RenderSize, RenderTargetConfig, Renderer, Resources, TextureBindings};
-pub use wgpu;
 use wgpu::{Device, Queue, Texture, TextureFormat, TextureUsages};
+#[cfg(not(feature = "wgpu30"))]
+pub use wgpu29 as wgpu;
+#[cfg(feature = "wgpu30")]
+pub use wgpu30 as wgpu;
 
 /// Immutable geometry for ordered spatial queries. Keep paint data in the same order.
 pub struct Cmd {
-    path: kurbo::BezPath,
+    path: std::sync::Arc<kurbo::BezPath>,
     bbox: kurbo::Rect,
     stroke: f64,
 }
@@ -26,6 +56,11 @@ impl Cmd {
     /// The index pads the control box by twice the stroke width.
     /// Reject non-finite controls and widths.
     pub fn new(path: kurbo::BezPath, stroke: f64) -> Option<Self> {
+        Self::from_shared(std::sync::Arc::new(path), stroke)
+    }
+
+    /// Validate an existing immutable outline without copying its elements.
+    pub fn from_shared(path: std::sync::Arc<kurbo::BezPath>, stroke: f64) -> Option<Self> {
         let bbox = path.control_box();
         if !path.is_finite()
             || !stroke.is_finite()
@@ -36,6 +71,17 @@ impl Cmd {
         }
         Some(Self { path, bbox, stroke })
     }
+    /// Index an instance in page coordinates. The caller applies the same
+    /// translation when filling the local path. Stroke blocks use page paths.
+    pub fn translated_fill(&self, offset: kurbo::Vec2) -> Option<Self> {
+        let bbox = self.bbox + offset;
+        (self.stroke == 0. && bbox.is_finite()).then(|| Self {
+            path: self.path.clone(),
+            bbox,
+            stroke: 0.,
+        })
+    }
+
     pub fn path(&self) -> &kurbo::BezPath {
         &self.path
     }
@@ -137,10 +183,9 @@ fn layout(w: u32, h: u32, o: Options) -> Result<(u16, usize, usize), Error> {
 }
 /// Retained map renderer for one device and viewport. Recreate on resize.
 pub struct MapRenderer {
-    neighborhood: Option<(Camera, u16, Camera, Texture)>,
+    neighborhood: Option<(Camera, tiles::Guard, Camera, Texture)>,
     spare: u64,
-    full: Renderer,
-    resources: Resources,
+    full: backend::Raster,
     scene: Scene,
     tiles: tiles::Cache,
     anchors: anchors::Anchors,
@@ -157,14 +202,7 @@ impl MapRenderer {
             return Err(Error::InvalidTarget);
         }
         let (side, limit, cap) = layout(width, height, o)?;
-        let (full, resources) = Renderer::new(
-            d,
-            &RenderTargetConfig {
-                width,
-                height,
-                format: t.format(),
-            },
-        );
+        let full = backend::Raster::new(d, t.format(), width, height);
         let (w, h) = (width as u16, height as u16);
         Ok(Self {
             neighborhood: None,
@@ -172,7 +210,6 @@ impl MapRenderer {
                 - 4 * (limit as u64 * (u64::from(side) + 4).pow(2)
                     + cap as u64 * u64::from(width) * u64::from(height)),
             full,
-            resources,
             scene: Scene::new(w, h),
             tiles: tiles::Cache::new(d, t, side, limit, o.workers.min(2)),
             anchors: anchors::Anchors::new(cap),
@@ -180,6 +217,17 @@ impl MapRenderer {
             h,
         })
     }
+    /// Release speculative textures and scratch allocations between frames.
+    /// The last anchor is an independent image and remains usable.
+    #[cfg(feature = "wgpu30")]
+    pub fn compact_idle(&mut self) {
+        self.neighborhood = None;
+        self.anchors.retain_current();
+        self.scene = Scene::new(self.w, self.h);
+        self.tiles.compact();
+        self.full.compact();
+    }
+
     pub fn invalidate(&mut self) {
         self.neighborhood = None;
         self.tiles.clear();
@@ -228,7 +276,7 @@ impl MapRenderer {
                 &mut d.create_command_encoder(&Default::default()),
                 c,
                 Some(r),
-                tiles::Mode::Prepare(0),
+                tiles::Mode::Prepare(tiles::Guard::default()),
                 &draw,
             )
             .map(|v| v.1)
@@ -247,12 +295,58 @@ impl MapRenderer {
         radius: u16,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) -> Result<usize, Error> {
+        self.prepare_pan_directional(d, q, t, c, radius, (0., 0.), draw)
+    }
+    /// Prepare neighboring tiles using the last observed camera translation in
+    /// screen pixels. Positive x exposes the left edge, positive y the top.
+    /// An idle axis keeps up to 64 px of guard on each side. Zero motion and
+    /// invalid input use the symmetric policy. Call only while idle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pan_directional(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+        radius: u16,
+        motion: (f64, f64),
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<usize, Error> {
+        self.prepare_guard(d, q, t, c, tiles::Guard::new(radius, motion), true, draw)
+    }
+
+    /// Warm a small symmetric guard while waiting for the first movement.
+    /// Leave the tiles unpacked so a later directional pass can reuse them.
+    pub fn stage_pan(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+        radius: u16,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<usize, Error> {
+        self.prepare_guard(d, q, t, c, tiles::Guard::new(radius, (0., 0.)), false, draw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_guard(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        t: &Texture,
+        c: Camera,
+        guard: tiles::Guard,
+        pack: bool,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<usize, Error> {
         self.check(t, c)?;
+        let radius = guard.radius();
         if radius == 0
             || self
                 .neighborhood
                 .as_ref()
-                .is_some_and(|(a, r, _, _)| *a == c && *r >= radius)
+                .is_some_and(|(a, r, _, _)| *a == c && r.contains(guard))
         {
             return Ok(0);
         }
@@ -270,23 +364,24 @@ impl MapRenderer {
             &mut d.create_command_encoder(&Default::default()),
             c,
             Some(r),
-            tiles::Mode::Prepare(radius),
+            tiles::Mode::Prepare(guard),
             &draw,
         )?;
         // A smaller guard for another pixel phase can use the tile cache
         // without evicting a larger packed neighborhood.
-        if n == 0
+        if pack
+            && n == 0
             && self
                 .neighborhood
                 .as_ref()
-                .is_none_or(|(_, r, _, _)| *r <= radius)
+                .is_none_or(|(_, r, _, _)| r.radius() <= radius)
             && let Some(center) = self.anchors.current()
         {
             self.neighborhood = None;
             self.neighborhood = self
                 .tiles
-                .pack(d, q, center, c, radius, self.spare)
-                .map(|(a, t)| (c, radius, a, t));
+                .pack(d, q, center, c, guard, self.spare)
+                .map(|(a, t)| (c, guard, a, t));
         }
         Ok(n)
     }
@@ -380,21 +475,7 @@ impl MapRenderer {
             let Some(draw) = draw else { return Ok(None) };
             self.scene.reset();
             draw(&mut self.scene, self.w, self.h, c);
-            self.full
-                .render(
-                    &self.scene,
-                    &mut self.resources,
-                    d,
-                    q,
-                    &mut enc,
-                    &RenderSize {
-                        width: self.w.into(),
-                        height: self.h.into(),
-                    },
-                    &t.create_view(&Default::default()),
-                    &TextureBindings::new(),
-                )
-                .map_err(|_| Error::Render)?;
+            self.full.render(&self.scene, d, q, &mut enc, t)?;
             self.anchors.store(d, &mut enc, t, c);
             Work::Full
         };

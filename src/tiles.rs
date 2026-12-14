@@ -1,15 +1,60 @@
-use crate::{Camera, Error, Scene, anchors::Region, kurbo::Rect};
-use rayon::prelude::*;
-use vello_hybrid::{RenderSize, RenderTargetConfig, Renderer, Resources, TextureBindings};
-use wgpu::{
+use crate::backend::Raster;
+use crate::wgpu::{
     CommandEncoder, Device, Extent3d, Origin3d, Queue, Texture, TextureDescriptor,
     TextureDimension, TextureUsages,
 };
+use crate::{Camera, Error, Scene, anchors::Region, kurbo::Rect};
+use rayon::prelude::*;
 const PAD: i64 = 2;
 pub enum Mode {
     Draw,
     Cached,
-    Prepare(u16),
+    Prepare(Guard),
+}
+// Screen-space margins, ordered left/right and top/bottom. Translating the
+// camera origin to the right uncovers the left edge of the map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Guard {
+    x: [u16; 2],
+    y: [u16; 2],
+}
+impl Guard {
+    pub fn new(radius: u16, (dx, dy): (f64, f64)) -> Self {
+        let symmetric = !dx.is_finite() || !dy.is_finite() || (dx == 0. && dy == 0.);
+        let axis = |v: f64| {
+            if !symmetric && v == 0. {
+                [radius.min(64); 2]
+            } else {
+                [
+                    if symmetric || v > 0. { radius } else { 0 },
+                    if symmetric || v < 0. { radius } else { 0 },
+                ]
+            }
+        };
+        Self {
+            x: axis(dx),
+            y: axis(dy),
+        }
+    }
+    pub fn contains(self, other: Self) -> bool {
+        self.x
+            .into_iter()
+            .chain(self.y)
+            .zip(other.x.into_iter().chain(other.y))
+            .all(|(a, b)| a >= b)
+    }
+    pub fn radius(self) -> u16 {
+        self.x[0].max(self.x[1]).max(self.y[0]).max(self.y[1])
+    }
+}
+fn guarded_span(
+    origin: i64,
+    length: u32,
+    side: i64,
+    guard: [u16; 2],
+) -> std::ops::RangeInclusive<i64> {
+    let [before, after] = guard.map(|n| i64::from(n).min(side));
+    span(origin + before, length + (before + after) as u32, side)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
@@ -38,15 +83,13 @@ pub struct Cache {
     limit: usize,
     age: u64,
     tiles: Vec<Tile>,
-    renderer: Renderer,
-    resources: Resources,
+    renderer: Raster,
     pool: Option<rayon::ThreadPool>,
 }
 fn span(origin: i64, length: u32, side: i64) -> std::ops::RangeInclusive<i64> {
     (-origin).div_euclid(side)..=(i64::from(length) - 1 - origin).div_euclid(side)
 }
-// Keep one blit per tile. Trim any complete edge already restored by the
-// anchor. A diagonal corner can leave an L shape, so copy that tile whole.
+// Coarse bounds for scheduling. Split partial corners only at submission.
 fn copy_area(mut dest: Rect, skip: Option<Region>) -> Option<Rect> {
     let Some(r) = skip else { return Some(dest) };
     if r.damage.is_some_and(|a| a.intersect(dest).area() > 0.) {
@@ -68,6 +111,36 @@ fn copy_area(mut dest: Rect, skip: Option<Region>) -> Option<Rect> {
     }
     (dest.x0 < dest.x1 && dest.y0 < dest.y1).then_some(dest)
 }
+// Subtract the restored rectangle and add back only damaged pixels.
+// Keep each piece disjoint, including the corner of a diagonal pan.
+fn copy_pieces(dest: Rect, skip: Option<Region>, mut emit: impl FnMut(Rect)) {
+    let Some(region) = skip else {
+        return emit(dest);
+    };
+    let a = region.area.intersect(dest);
+    if a.area() <= 0. {
+        return emit(dest);
+    }
+    if dest.y0 < a.y0 {
+        emit(Rect::new(dest.x0, dest.y0, dest.x1, a.y0));
+    }
+    if dest.y1 > a.y1 {
+        emit(Rect::new(dest.x0, a.y1, dest.x1, dest.y1));
+    }
+    if dest.x0 < a.x0 {
+        emit(Rect::new(dest.x0, a.y0, a.x0, a.y1));
+    }
+    if dest.x1 > a.x1 {
+        emit(Rect::new(a.x1, a.y0, dest.x1, a.y1));
+    }
+    if let Some(d) = region.damage {
+        let dirty = Rect::new(d.x0.floor(), d.y0.floor(), d.x1.ceil(), d.y1.ceil()).intersect(a);
+        if dirty.area() > 0. {
+            emit(dirty);
+        }
+    }
+}
+
 // Keep GPU submission on the caller thread. A rendezvous channel lets each
 // worker start its next tile as soon as the previous scene is handed off.
 // At most one scene per worker plus the scene being submitted is live.
@@ -99,6 +172,12 @@ fn pipeline<K: Copy + Send + Sync, S: Send>(
     })
 }
 impl Cache {
+    #[cfg(feature = "wgpu30")]
+    pub fn compact(&mut self) {
+        self.clear();
+        self.renderer.compact();
+    }
+
     // Only the most recent completed ring is pinned at the current age.
     pub fn pack(
         &mut self,
@@ -106,19 +185,18 @@ impl Cache {
         q: &Queue,
         center: &Texture,
         c: Camera,
-        radius: u16,
+        guard: Guard,
         spare: u64,
     ) -> Option<(Camera, Texture)> {
         let s = self.side;
-        let m = i64::from(radius).min(s);
-        let bounds = |origin: f64, length: u32| {
+        let bounds = |origin: f64, length: u32, margins| {
             let o = origin.floor() as i64;
-            let range = span(o + m, length + 2 * m as u32, s);
+            let range = guarded_span(o, length, s, margins);
             let start = o + range.start() * s;
             (start, (o + (range.end() + 1) * s - start) as u32)
         };
-        let (x, width) = bounds(c.x, center.width());
-        let (y, height) = bounds(c.y, center.height());
+        let (x, width) = bounds(c.x, center.width(), guard.x);
+        let (y, height) = bounds(c.y, center.height(), guard.y);
         if width.max(height) > d.limits().max_texture_dimension_2d
             || 4 * u64::from(width) * u64::from(height) > spare
         {
@@ -181,14 +259,7 @@ impl Cache {
     }
     pub fn new(d: &Device, t: &Texture, side: u16, limit: usize, workers: usize) -> Self {
         let width = side as u32 + 4;
-        let (renderer, resources) = Renderer::new(
-            d,
-            &RenderTargetConfig {
-                format: t.format(),
-                width,
-                height: width,
-            },
-        );
+        let renderer = Raster::new(d, t.format(), width, width);
         let pool = if workers > 1 {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -203,7 +274,6 @@ impl Cache {
             age: 0,
             tiles: Vec::new(),
             renderer,
-            resources,
             pool,
         }
     }
@@ -235,17 +305,18 @@ impl Cache {
     ) -> Result<(usize, usize), Error> {
         let s = self.side;
         let prefetch = matches!(mode, Mode::Prepare(_));
-        let margin = if let Mode::Prepare(r) = mode {
-            i64::from(r).min(s)
+        let guard = if let Mode::Prepare(r) = mode {
+            r
         } else {
-            0
+            Guard::default()
         };
+        let packing = guard.radius() > 0;
         let (ox, oy) = (c.x.floor() as i64, c.y.floor() as i64);
         let (w, h) = (t.width(), t.height());
         self.age = self.age.wrapping_add(1);
         let mut hits = 0;
         let mut pending = Vec::new();
-        let mut copy = |key: Key, tex: &Texture, area: Rect| {
+        let mut blit = |key: Key, tex: &Texture, area: Rect| {
             if prefetch {
                 return;
             }
@@ -272,17 +343,26 @@ impl Cache {
                 },
             );
         };
-        let extra = 2 * margin as u32;
-        for y in span(oy + margin, h + extra, s) {
-            for x in span(ox + margin, w + extra, s) {
+        let mut copy = |key, tex: &Texture, area| {
+            copy_pieces(area, skip, |piece| blit(key, tex, piece));
+        };
+        let columns = guarded_span(ox, w, s, guard.x);
+        for y in guarded_span(oy, h, s, guard.y) {
+            for x in columns.clone() {
                 let l = ox + x * s;
                 let top = oy + y * s;
-                let dest = Rect::new(
-                    l.max(-margin) as f64,
-                    top.max(-margin) as f64,
-                    (l + s).min(w as i64 + margin) as f64,
-                    (top + s).min(h as i64 + margin) as f64,
-                );
+                // The packed texture includes entire grid cells, even on an
+                // axis with zero requested margin. Clip only visible copies.
+                let dest = if packing {
+                    Rect::new(l as f64, top as f64, (l + s) as f64, (top + s) as f64)
+                } else {
+                    Rect::new(
+                        l.max(0) as f64,
+                        top.max(0) as f64,
+                        (l + s).min(w as i64) as f64,
+                        (top + s).min(h as i64) as f64,
+                    )
+                };
                 let Some(area) = copy_area(dest, skip) else {
                     continue;
                 };
@@ -306,7 +386,7 @@ impl Cache {
             return Err(Error::Budget);
         }
         if prefetch {
-            if margin > 0 {
+            if packing {
                 pending.sort_by_key(|(_, a)| {
                     let dx = (-a.x1).max(a.x0 - f64::from(w)).max(0.);
                     let dy = (-a.y1).max(a.y0 - f64::from(h)).max(0.);
@@ -323,10 +403,6 @@ impl Cache {
             return Ok((hits, 0));
         }
         let side = (s + 4) as u16;
-        let size = RenderSize {
-            width: side.into(),
-            height: side.into(),
-        };
         let build = |(k, _): &(Key, Rect)| {
             let mut scene = Scene::new(side, side);
             draw(&mut scene, side, side, k.camera(s));
@@ -361,18 +437,7 @@ impl Cache {
             };
             // Vello stages writes to shared buffers. Submit each miss before reusing them.
             let mut cmd = d.create_command_encoder(&Default::default());
-            self.renderer
-                .render(
-                    &scene,
-                    &mut self.resources,
-                    d,
-                    q,
-                    &mut cmd,
-                    &size,
-                    &tex.create_view(&Default::default()),
-                    &TextureBindings::new(),
-                )
-                .map_err(|_| Error::Render)?;
+            self.renderer.render(&scene, d, q, &mut cmd, &tex)?;
             q.submit([cmd.finish()]);
             copy(key, &tex, area);
             self.tiles.push(Tile {
@@ -388,6 +453,67 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directional_guard_covers_the_entire_packed_rectangle() {
+        let all = Guard::new(320, (0., 0.));
+        let diagonal = Guard::new(320, (53., 37.));
+        let reverse = Guard::new(320, (-53., -37.));
+        assert_eq!(Guard::new(320, (f64::NAN, 1.)), all);
+        assert_eq!(Guard::new(320, (53., 0.)).y, [64; 2]);
+        assert!(all.contains(diagonal));
+        assert!(!diagonal.contains(reverse));
+        assert!(!diagonal.contains(all));
+        let center = Rect::new(0., 0., 1379., 658.);
+        let count = |g: Guard| {
+            let mut needed = 0;
+            for j in guarded_span(1227, 658, 384, g.y) {
+                for i in guarded_span(-206, 1379, 384, g.x) {
+                    let x = (-206 + i * 384) as f64;
+                    let y = (1227 + j * 384) as f64;
+                    let tile = Rect::new(x, y, x + 384., y + 384.);
+                    let region = Some(Region {
+                        area: center,
+                        damage: None,
+                    });
+                    let prepared = copy_area(tile, region).is_some();
+                    assert_eq!(prepared, !center.contains_rect(tile));
+                    needed += usize::from(prepared);
+                }
+            }
+            needed
+        };
+        assert_eq!(count(all), 27);
+        assert_eq!(count(diagonal), 21);
+        assert_eq!(guarded_span(-206, 1379, 384, diagonal.x), -1..=4);
+        assert_eq!(guarded_span(1227, 658, 384, diagonal.y), -5..=-2);
+    }
+    #[test]
+    fn diagonal_copies_only_exposed_pixels_and_outward_rounded_damage() {
+        let screen = Rect::new(0., 0., 1379., 658.);
+        for x in [-53., 53.] {
+            for y in [-37., 37.] {
+                let area = screen.intersect(screen + crate::kurbo::Vec2::new(x, y));
+                let mut pieces = Vec::new();
+                copy_pieces(
+                    screen,
+                    Some(Region {
+                        area,
+                        damage: Some(Rect::new(60.2, 70., 61.1, 71.)),
+                    }),
+                    |r| pieces.push(r),
+                );
+                assert_eq!(pieces.len(), 3);
+                assert_eq!(
+                    pieces.iter().map(|r| r.area()).sum::<f64>(),
+                    screen.area() - area.area() + 2.
+                );
+                for (i, r) in pieces.iter().enumerate() {
+                    assert!(pieces.iter().take(i).all(|p| r.intersect(*p).area() == 0.));
+                }
+            }
+        }
+    }
+
     #[test]
     fn copied_edges_preserve_corners_and_damage() {
         let tile = Rect::new(0., 0., 384., 384.);

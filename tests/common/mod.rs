@@ -29,7 +29,10 @@ fn snapshot(d: &Device, q: &Queue, t: &Texture) -> Vec<u8> {
     q.submit([e.finish()]);
     buf.slice(..).map_async(MapMode::Read, |r| r.unwrap());
     d.poll(PollType::wait_indefinitely()).unwrap();
-    buf.slice(..).get_mapped_range().to_vec()
+    let view = buf.slice(..).get_mapped_range();
+    #[cfg(feature = "wgpu30")]
+    let view = view.expect("readback buffer mapped for the pixel comparison");
+    view.to_vec()
 }
 fn draw(s: &mut Scene, _: u16, _: u16, c: Camera) {
     s.set_transform(Affine::translate((c.x, c.y)) * Affine::scale(c.zoom));

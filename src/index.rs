@@ -1,8 +1,9 @@
 //! Broad phase for an immutable display list. Candidates are unique and in paint order.
 //! Fine clipping and the final AABB check stay in the caller.
 use super::Cmd;
+use crate::kurbo::{BezPath, PathEl, Point, Rect};
 use std::collections::HashMap;
-use vello_common::kurbo::{BezPath, PathEl, Point, Rect};
+use std::sync::Arc;
 
 type Word = (usize, u64);
 struct Grid {
@@ -89,15 +90,41 @@ impl Blocks {
         })
     }
 }
+enum Source<'a> {
+    Borrowed(&'a [Cmd]),
+    Shared(Arc<[Cmd]>),
+}
+impl Source<'_> {
+    fn commands(&self) -> &[Cmd] {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Shared(v) => v,
+        }
+    }
+}
 pub struct Index<'a> {
-    _source: &'a [Cmd],
+    source: Source<'a>,
     bounds: Rect,
     grids: [Grid; 2],
     words: usize,
     blocks: HashMap<usize, Blocks>,
 }
+impl Index<'static> {
+    /// Retain the immutable display list, including its original path allocations.
+    pub fn from_shared(cmds: Arc<[Cmd]>) -> Self {
+        Self::build(Source::Shared(cmds))
+    }
+}
 impl<'a> Index<'a> {
     pub fn new(cmds: &'a [Cmd]) -> Self {
+        Self::build(Source::Borrowed(cmds))
+    }
+    /// Paths indexed by the ids returned from queries, in paint order.
+    pub fn commands(&self) -> &[Cmd] {
+        self.source.commands()
+    }
+    fn build(source: Source<'a>) -> Self {
+        let cmds = source.commands();
         let padded = |c: &Cmd| c.bbox.inflate(2. * c.stroke, 2. * c.stroke);
         let bounds = cmds
             .iter()
@@ -129,11 +156,11 @@ impl<'a> Index<'a> {
             }
         }
         Self {
-            _source: cmds,
             bounds,
             grids,
             words: cmds.len().div_ceil(64),
             blocks,
+            source,
         }
     }
     /// Query the local camera and dimensions supplied to a render callback.
@@ -155,39 +182,52 @@ impl<'a> Index<'a> {
         let (lo, hi) = if y_up { (-bottom, -top) } else { (top, bottom) };
         let view = Rect::new((-x - 2.) / zoom, lo, (f64::from(width) - x + 2.) / zoom, hi);
         if !view.is_finite() {
-            return (0..self._source.len()).collect();
+            return (0..self.commands().len()).collect();
         }
         self.query(view)
     }
     /// Caller supplies at least the antialias guard in world units. Stroke padding is indexed.
     pub fn query(&self, view: Rect) -> Vec<usize> {
-        if !view.is_finite()
-            || view.x0 > view.x1
-            || view.y0 > view.y1
-            || !overlaps(self.bounds, view)
+        self.query_from(view, 0).collect()
+    }
+    /// Stream candidates in painter order, excluding a prefix already
+    /// handled by another layer. No second array of command ids is needed.
+    pub fn query_from(&self, view: Rect, first: usize) -> impl Iterator<Item = usize> + use<> {
+        let start = first / 64;
+        let mut mask = Vec::new();
+        if first < self.commands().len()
+            && view.is_finite()
+            && view.x0 <= view.x1
+            && view.y0 <= view.y1
+            && overlaps(self.bounds, view)
         {
-            return Vec::new();
-        }
-        let mut mask = vec![0u64; self.words];
-        for grid in &self.grids {
-            let [x, y, u, v] = grid.span(self.bounds, view);
-            for j in y..=v {
-                for cell in &grid.cells[j * grid.side + x..=j * grid.side + u] {
-                    for &(word, bits) in cell {
-                        mask[word] |= bits;
+            mask.resize(self.words.saturating_sub(start), 0u64);
+            for grid in &self.grids {
+                let [x, y, u, v] = grid.span(self.bounds, view);
+                for j in y..=v {
+                    for cell in &grid.cells[j * grid.side + x..=j * grid.side + u] {
+                        for &(word, bits) in cell {
+                            if word >= start {
+                                mask[word - start] |= bits;
+                            }
+                        }
                     }
                 }
             }
-        }
-        let count: usize = mask.iter().map(|b| b.count_ones() as usize).sum();
-        let mut out = Vec::with_capacity(count);
-        for (i, mut bits) in mask.into_iter().enumerate() {
-            while bits != 0 {
-                out.push(64 * i + bits.trailing_zeros() as usize);
-                bits &= bits - 1;
+            if let Some(word) = mask.first_mut() {
+                *word &= u64::MAX << (first % 64);
             }
         }
-        out
+        mask.into_iter().enumerate().flat_map(move |(i, mut bits)| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let id = (i + start) * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(id)
+            })
+        })
     }
     /// Retain complete blocks at the edges plus four adjacent segments for joins.
     /// Pointer identity only selects a matching immutable source, never dereferenced.
@@ -220,6 +260,40 @@ impl<'a> Index<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn shared_display_list_keeps_original_paths_alive() {
+        let mut path = BezPath::new();
+        path.move_to((2., 2.));
+        path.line_to((6., 6.));
+        let shared: Arc<[Cmd]> = Arc::from([Cmd::new(path, 1.).unwrap()]);
+        let ptr = shared[0].path().elements().as_ptr();
+        let index = Index::from_shared(shared);
+        assert_eq!(index.commands()[0].path().elements().as_ptr(), ptr);
+        assert_eq!(index.query(Rect::new(1., 1., 4., 4.)), [0]);
+    }
+    #[test]
+    fn translated_labels_share_local_geometry_and_query_in_world_space() {
+        let mut path = BezPath::new();
+        path.move_to((2., 2.));
+        path.line_to((6., 6.));
+        let path = Arc::new(path);
+        let original = Cmd::from_shared(path.clone(), 0.).unwrap();
+        let offset = crate::kurbo::Vec2::new(100., -50.);
+        let shifted = original.translated_fill(offset).unwrap();
+        assert!(std::ptr::eq(original.path(), shifted.path()));
+        assert!(original.translated_fill(offset * f64::INFINITY).is_none());
+        assert!(
+            Cmd::from_shared(path, 1.)
+                .unwrap()
+                .translated_fill(offset)
+                .is_none()
+        );
+        let cmds = [original, shifted];
+        let index = Index::new(&cmds);
+        let view = Rect::new(1., 1., 4., 4.);
+        assert_eq!(index.query(view), [0]);
+        assert_eq!(index.query(view + offset), [1]);
+    }
+    #[test]
     fn ordered_complete() {
         let cmds: Vec<_> = (0..519)
             .map(|i| {
@@ -232,7 +306,7 @@ mod tests {
                 };
                 Cmd {
                     bbox,
-                    path: BezPath::new(),
+                    path: Arc::new(BezPath::new()),
                     stroke: 1.,
                 }
             })
@@ -264,7 +338,7 @@ mod tests {
         }
         let cmds = [Cmd {
             bbox: path.control_box(),
-            path,
+            path: Arc::new(path),
             stroke: 1.,
         }];
         let idx = Index::new(&cmds);
@@ -272,6 +346,25 @@ mod tests {
         let p = idx.clip(0, &cmds[0].path, q).unwrap();
         assert_eq!(p.elements().len(), 41);
         assert!(p.elements().contains(&cmds[0].path.elements()[1001]));
+    }
+}
+
+#[test]
+fn streaming_skips_partial_and_whole_words() {
+    let cmds: Vec<_> = (0..135)
+        .map(|_| {
+            let mut path = BezPath::new();
+            path.move_to((0., 0.));
+            path.line_to((1., 1.));
+            Cmd::new(path, 0.).unwrap()
+        })
+        .collect();
+    let idx = Index::new(&cmds);
+    for start in [0, 1, 63, 64, 65, 134, 135, usize::MAX] {
+        assert!(
+            idx.query_from(Rect::new(-1., -1., 2., 2.), start)
+                .eq(start..135)
+        );
     }
 }
 
