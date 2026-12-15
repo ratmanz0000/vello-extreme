@@ -274,6 +274,11 @@ pub struct ImagePyramid {
     entries: Vec<((u32, bool), Texture)>,
 }
 impl ImagePyramid {
+    /// Number of distinct mip and sharpening keys retained for this source.
+    pub fn resident_levels(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn get(&mut self, key: (u32, bool)) -> Option<Texture> {
         let i = self.entries.iter().position(|(k, _)| *k == key)?;
         let entry = self.entries.remove(i);

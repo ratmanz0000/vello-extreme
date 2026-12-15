@@ -255,7 +255,9 @@ pub fn viewport_returns(backend: Backend) {
     assert!(!resized.reused);
     assert_eq!(resized.texture.width(), 512);
     assert_eq!(v.images().get(key), Some(mip));
+    assert_eq!(v.images().resident_levels(), 1);
     v.invalidate();
     assert!(v.images().get(key).is_none());
+    assert_eq!(v.images().resident_levels(), 0);
     assert!(!v.render(&d, &q, (512, 384), a, draw).unwrap().reused);
 }
