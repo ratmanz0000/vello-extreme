@@ -480,6 +480,14 @@ impl MapRenderer {
             }
         } else {
             let Some(draw) = draw else { return Ok(None) };
+            if self.tiles.reusable(c, t.width(), t.height()) {
+                let (hits, misses) =
+                    self.tiles
+                        .render(d, q, t, &mut enc, c, None, tiles::Mode::Draw, &draw)?;
+                self.anchors.store(d, &mut enc, t, c);
+                q.submit([enc.finish()]);
+                return Ok(Some(Work::Tiles { hits, misses }));
+            }
             self.submit_full(d, q, t, c, enc, allow_bands, draw)?;
             return Ok(Some(Work::Full));
         };

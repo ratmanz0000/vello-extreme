@@ -108,6 +108,7 @@ pub struct Index<'a> {
     grids: [Grid; 2],
     words: usize,
     blocks: HashMap<usize, Blocks>,
+    roads: HashMap<usize, std::sync::OnceLock<[Option<BezPath>; 3]>>,
 }
 impl Index<'static> {
     /// Retain the immutable display list, including its original path allocations.
@@ -155,7 +156,18 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        // Assign slots in paint order, never by the order of parallel tile draws.
+        let mut budget = 65_536usize;
+        let mut roads = HashMap::new();
+        for (id, cmd) in cmds.iter().enumerate() {
+            let n = cmd.path.elements().len();
+            if n <= budget && n <= 8192 && blocks.contains_key(&id) {
+                budget -= n;
+                roads.insert(id, std::sync::OnceLock::new());
+            }
+        }
         Self {
+            roads,
             bounds,
             grids,
             words: cmds.len().div_ceil(64),
@@ -229,6 +241,29 @@ impl<'a> Index<'a> {
             })
         })
     }
+    /// Shared page-space geometry for solid round open strokes only.
+    /// Choose a single level for every tile of a frame. Dense paths keep
+    /// their original block index rather than scanning a long substitute.
+    pub fn road_path(&self, id: usize, zoom: f64) -> Option<&BezPath> {
+        let source = self.commands().get(id)?.path();
+        let limits = [0.5, 1., 2.];
+        let Some(level) = limits.iter().position(|&z| zoom > 0. && zoom <= z) else {
+            return Some(source);
+        };
+        let Some(slot) = self.roads.get(&id) else {
+            return Some(source);
+        };
+        let paths = slot.get_or_init(|| {
+            let lod = crate::Lod::roads(source);
+            limits.map(|z| {
+                let path = lod.path(z);
+                (path.elements().len() <= 512
+                    && path.elements().len() * 2 <= source.elements().len())
+                .then(|| path.clone())
+            })
+        });
+        Some(paths.get(level).and_then(Option::as_ref).unwrap_or(source))
+    }
     /// Retain complete blocks at the edges plus four adjacent segments for joins.
     /// Pointer identity only selects a matching immutable source, never dereferenced.
     pub fn clip(&self, id: usize, path: &BezPath, view: Rect) -> Option<BezPath> {
@@ -259,6 +294,31 @@ impl<'a> Index<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn road_levels_share_geometry_and_keep_fine_and_closed_paths() {
+        let mut road = BezPath::new();
+        road.move_to((0., 0.));
+        for i in 1..1500 {
+            road.line_to((i as f64, 0.));
+        }
+        let mut ring = road.clone();
+        ring.close_path();
+        let cmds = [Cmd::new(road, 1.).unwrap(), Cmd::new(ring, 1.).unwrap()];
+        let index = Index::new(&cmds);
+        let low = index.road_path(0, 0.7).unwrap();
+        assert_eq!(low.elements().len(), 2);
+        assert!(std::ptr::eq(low, index.road_path(0, 1.).unwrap()));
+        assert!(std::ptr::eq(
+            cmds[0].path(),
+            index.road_path(0, 3.).unwrap()
+        ));
+        assert!(std::ptr::eq(
+            cmds[1].path(),
+            index.road_path(1, 1.).unwrap()
+        ));
+        assert!(index.road_path(2, 1.).is_none());
+    }
+
     #[test]
     fn shared_display_list_keeps_original_paths_alive() {
         let mut path = BezPath::new();

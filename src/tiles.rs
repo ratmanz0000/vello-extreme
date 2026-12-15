@@ -171,7 +171,46 @@ pub(super) fn pipeline<K: Copy + Send + Sync, S: Send>(
         Ok(())
     })
 }
+// A nearly complete exact-scale grid can outlive its full-frame anchor.
+// Count each resident tile once, without encoding copies on a cold miss.
+fn reusable(
+    keys: impl Iterator<Item = Key>,
+    c: Camera,
+    side: i64,
+    w: u32,
+    h: u32,
+    limit: usize,
+) -> bool {
+    let xs = span(c.x.floor() as i64, w, side);
+    let ys = span(c.y.floor() as i64, h, side);
+    let total = xs.clone().count() * ys.clone().count();
+    if total == 0 || total > limit {
+        return false;
+    }
+    let hits = keys
+        .filter(|k| {
+            k.zoom == c.zoom.to_bits()
+                && k.fx == (c.x - c.x.floor()).to_bits()
+                && k.fy == (c.y - c.y.floor()).to_bits()
+                && xs.contains(&k.x)
+                && ys.contains(&k.y)
+        })
+        .count();
+    hits >= total - (total / 4).min(2)
+}
+
 impl Cache {
+    pub(super) fn reusable(&self, c: Camera, w: u32, h: u32) -> bool {
+        !self.tiles.is_empty()
+            && reusable(
+                self.tiles.iter().map(|t| t.key),
+                c,
+                self.side,
+                w,
+                h,
+                self.limit,
+            )
+    }
     #[cfg(feature = "wgpu30")]
     pub fn compact(&mut self) {
         self.clear();
@@ -453,6 +492,41 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_requires_exact_phase_scale_and_coverage() {
+        let c = Camera {
+            zoom: 1.,
+            x: 0.,
+            y: 0.,
+        };
+        let keys = (0..3).map(|x| Key {
+            zoom: 1f64.to_bits(),
+            fx: 0,
+            fy: 0,
+            x,
+            y: 0,
+        });
+        assert!(reusable(keys.clone(), c, 64, 256, 64, 4));
+        assert!(!reusable(keys.clone().take(2), c, 64, 256, 64, 4));
+        assert!(!reusable(
+            keys.clone(),
+            Camera { zoom: 2., ..c },
+            64,
+            256,
+            64,
+            4
+        ));
+        assert!(!reusable(
+            keys.clone(),
+            Camera { x: 0.25, ..c },
+            64,
+            256,
+            64,
+            8
+        ));
+        assert!(!reusable(keys, c, 64, 256, 64, 3));
+    }
+
     #[test]
     fn directional_guard_covers_the_entire_packed_rectangle() {
         let all = Guard::new(320, (0., 0.));
