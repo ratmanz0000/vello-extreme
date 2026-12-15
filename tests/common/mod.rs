@@ -219,6 +219,15 @@ pub fn viewport_returns(backend: Backend) {
         y: 0.,
     };
     let b = Camera { zoom: 2., ..a };
+    for (camera, expected) in [(a, false), (b, false), (a, true), (b, true)] {
+        let frame = v
+            .render_atlas(&d, &q, size, camera, |s, _, w, h, c| {
+                crossing(s, w, h, c);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(frame.reused, expected);
+    }
     let first = v.render(&d, &q, size, a, crossing).unwrap();
     assert!(!first.reused);
     let rgba = snapshot(&d, &q, &first.texture);

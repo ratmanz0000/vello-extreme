@@ -62,6 +62,8 @@ pub struct Viewport {
     anchor: Option<Camera>,
     idle: Option<(Camera, (f64, f64))>,
     pressure: bool,
+    #[cfg(feature = "wgpu30")]
+    atlas: bool,
     cold_bands: bool,
     images: ImagePyramid,
 }
@@ -77,6 +79,8 @@ impl Viewport {
             anchor: None,
             idle: None,
             pressure: false,
+            #[cfg(feature = "wgpu30")]
+            atlas: false,
             cold_bands: false,
             images: ImagePyramid::default(),
         })
@@ -185,6 +189,8 @@ impl Viewport {
         if !c.valid() {
             return Err(Error::InvalidCamera);
         }
+        #[cfg(feature = "wgpu30")]
+        self.switch_atlas(false);
         if size != (self.renderer.w.into(), self.renderer.h.into()) {
             (self.targets, self.renderer) = Self::allocate(d, size.0, size.1)?;
             self.reset_views();
@@ -450,5 +456,59 @@ mod tests {
         *cache.select(&a, true, |_| true) = 9;
         cache.select(&b, true, |_| false);
         assert_eq!(*cache.select(&a, true, |_| true), 0);
+    }
+}
+
+#[cfg(feature = "wgpu30")]
+impl Viewport {
+    fn switch_atlas(&mut self, enabled: bool) {
+        if self.atlas != enabled {
+            self.reset_views();
+            self.renderer.invalidate();
+            self.atlas = enabled;
+        }
+    }
+
+    /// Keep glyph uploads and draws on the same renderer. Do not splice
+    /// path tiles into atlas frames, even on an integer pan.
+    pub fn render_atlas(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        size: (u32, u32),
+        c: Camera,
+        draw: impl FnOnce(&mut Scene, &mut crate::Resources, u16, u16, Camera) -> Result<(), Error>,
+    ) -> Result<Presented, Error> {
+        if !c.valid() {
+            return Err(Error::InvalidCamera);
+        }
+        self.switch_atlas(true);
+        if size != (self.renderer.w.into(), self.renderer.h.into()) {
+            (self.targets, self.renderer) = Self::allocate(d, size.0, size.1)?;
+            self.reset_views();
+            self.next = 0;
+        }
+        let slot = self.next;
+        let target = self.targets.get(slot).ok_or(Error::InvalidTarget)?;
+        let reused = self.outputs.matches(slot, c);
+        if !reused {
+            *self.outputs.0.get_mut(slot).ok_or(Error::InvalidTarget)? = None;
+            let r = &mut self.renderer;
+            let (w, h) = (r.w, r.h);
+            let scene = r.scene.get_or_insert_with(|| Scene::new(w, h));
+            scene.reset();
+            draw(scene, r.full.resources(d, q, w, h), w, h, c)?;
+            let mut enc = d.create_command_encoder(&Default::default());
+            r.full.render(scene, d, q, &mut enc, target)?;
+            q.submit([enc.finish()]);
+            self.outputs.rendered(slot, c);
+        }
+        self.next ^= 1;
+        Ok(Presented {
+            texture: target.clone(),
+            slot,
+            reused,
+            work: if reused { Work::Restored } else { Work::Full },
+        })
     }
 }

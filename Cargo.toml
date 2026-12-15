@@ -20,7 +20,7 @@ rayon = "1.12"
 vello_hybrid = { version = "=0.2.0", default-features = false, features = ["wgpu", "std"], optional = true }
 vello_common = { version = "=0.2.0", default-features = false, features = ["std"], optional = true }
 wgpu29 = { package = "wgpu", version = "29", default-features = false, features = ["std", "wgsl"], optional = true }
-vello_gpu = { version = "=0.5.0", default-features = false, features = ["wgpu", "std"], optional = true }
+vello_gpu = { version = "=0.5.0", default-features = false, features = ["wgpu", "std", "text", "full_image_support"], optional = true }
 vello_common30 = { package = "vello_common", version = "=0.5.0", default-features = false, features = ["std"], optional = true }
 wgpu30 = { package = "wgpu", version = "30", default-features = false, features = ["std", "wgsl"], optional = true }
 

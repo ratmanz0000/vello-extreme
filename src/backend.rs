@@ -43,6 +43,30 @@ impl Raster {
         }
     }
 
+    #[cfg(feature = "wgpu30")]
+    pub(crate) fn resources(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        width: u16,
+        height: u16,
+    ) -> &mut Resources {
+        &mut self
+            .state
+            .get_or_insert_with(|| {
+                Renderer::new(
+                    d,
+                    q,
+                    &RenderTargetConfig {
+                        width,
+                        height,
+                        format: TextureFormat::Rgba8Unorm,
+                    },
+                )
+            })
+            .1
+    }
+
     pub(crate) fn render(
         &mut self,
         scene: &Scene,

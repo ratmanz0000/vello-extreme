@@ -26,7 +26,7 @@ pub use vello_common::{kurbo, peniko};
 #[cfg(feature = "wgpu30")]
 pub use vello_common30::{kurbo, peniko};
 #[cfg(feature = "wgpu30")]
-pub use vello_gpu::Scene;
+pub use vello_gpu::{Resources, Scene};
 /// Push a Gaussian filter in the scene's current coordinate space.
 /// A successful push must be paired with a single pop_layer.
 #[cfg(feature = "wgpu30")]
