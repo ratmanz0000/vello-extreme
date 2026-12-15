@@ -259,6 +259,14 @@ pub fn viewport_returns(backend: Backend) {
                 })
                 .unwrap();
             assert!(!frame.reused);
+            assert_eq!(
+                frame.work,
+                if offset == 0. && reference.is_some() {
+                    Work::Restored
+                } else {
+                    Work::Full
+                }
+            );
             let pixels = snapshot(&d, &q, &frame.texture);
             let mut ink = Vec::new();
             for (i, p) in pixels.chunks_exact(4).enumerate() {

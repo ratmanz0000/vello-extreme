@@ -491,15 +491,29 @@ impl Viewport {
         let slot = self.next;
         let target = self.targets.get(slot).ok_or(Error::InvalidTarget)?;
         let reused = self.outputs.matches(slot, c);
+        let mut work = Work::Restored;
         if !reused {
             *self.outputs.0.get_mut(slot).ok_or(Error::InvalidTarget)? = None;
             let r = &mut self.renderer;
             let (w, h) = (r.w, r.h);
-            let scene = r.scene.get_or_insert_with(|| Scene::new(w, h));
-            scene.reset();
-            draw(scene, r.full.resources(d, q, w, h), w, h, c)?;
             let mut enc = d.create_command_encoder(&Default::default());
-            r.full.render(scene, d, q, &mut enc, target)?;
+            let region = r.anchors.select(target, c);
+            let exact = region
+                .as_ref()
+                .is_some_and(|a| a.area.width() == f64::from(w) && a.area.height() == f64::from(h));
+            if let Some(clean) = region.as_ref().filter(|a| exact && a.damage.is_none()) {
+                r.anchors.restore(&mut enc, target, c, *clean);
+            } else {
+                let scene = r.scene.get_or_insert_with(|| Scene::new(w, h));
+                scene.reset();
+                draw(scene, r.full.resources(d, q, w, h), w, h, c)?;
+                r.full.render(scene, d, q, &mut enc, target)?;
+                // A small pan must not evict a different zoom level.
+                if region.is_none() || exact {
+                    r.anchors.store(d, &mut enc, target, c);
+                }
+                work = Work::Full;
+            }
             q.submit([enc.finish()]);
             self.outputs.rendered(slot, c);
         }
@@ -508,7 +522,7 @@ impl Viewport {
             texture: target.clone(),
             slot,
             reused,
-            work: if reused { Work::Restored } else { Work::Full },
+            work,
         })
     }
 }
