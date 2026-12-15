@@ -84,7 +84,7 @@ pub struct Cache {
     age: u64,
     tiles: Vec<Tile>,
     renderer: Raster,
-    pool: Option<rayon::ThreadPool>,
+    pub(super) pool: Option<rayon::ThreadPool>,
 }
 fn span(origin: i64, length: u32, side: i64) -> std::ops::RangeInclusive<i64> {
     (-origin).div_euclid(side)..=(i64::from(length) - 1 - origin).div_euclid(side)
@@ -144,7 +144,7 @@ fn copy_pieces(dest: Rect, skip: Option<Region>, mut emit: impl FnMut(Rect)) {
 // Keep GPU submission on the caller thread. A rendezvous channel lets each
 // worker start its next tile as soon as the previous scene is handed off.
 // At most one scene per worker plus the scene being submitted is live.
-fn pipeline<K: Copy + Send + Sync, S: Send>(
+pub(super) fn pipeline<K: Copy + Send + Sync, S: Send>(
     pool: Option<&rayon::ThreadPool>,
     keys: &[K],
     build: impl Fn(&K) -> S + Sync,

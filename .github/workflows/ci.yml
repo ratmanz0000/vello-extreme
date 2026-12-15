@@ -20,3 +20,10 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
         run: xvfb-run -a cargo +1.97.0 test --locked --release --test opengl -- --ignored --test-threads=1
+      - name: Check parallel zoom rendering with wgpu 30
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: |
+          cargo +1.97.0 test --workspace --locked --release --no-default-features --features wgpu30,vulkan,gles
+          xvfb-run -a cargo +1.97.0 test --locked --release --no-default-features --features wgpu30,vulkan,gles --test vulkan --test opengl -- --ignored --test-threads=1

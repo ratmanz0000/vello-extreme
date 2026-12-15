@@ -219,14 +219,38 @@ pub fn viewport_returns(backend: Backend) {
         y: 0.,
     };
     let b = Camera { zoom: 2., ..a };
-    let first = v.render(&d, &q, size, a, draw).unwrap();
+    let first = v.render(&d, &q, size, a, crossing).unwrap();
     assert!(!first.reused);
     let rgba = snapshot(&d, &q, &first.texture);
     assert!(rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
-    let second = v.render(&d, &q, size, b, draw).unwrap();
+    // The zoom changes the sampling phase of translucent overlapping fills.
+    // Compare every byte, including both sides of the split, against a
+    // standalone full pass. Reusing the same viewport here would hit its cache.
+    fn crossing(s: &mut Scene, w: u16, h: u16, c: Camera) {
+        draw(s, w, h, c);
+        let mut path = vello_extreme::kurbo::BezPath::new();
+        path.move_to((8.25, 38.5));
+        path.line_to((196.75, 141.5));
+        path.line_to((196.75, 144.5));
+        path.close_path();
+        s.set_paint(Color::from_rgba8(21, 170, 40, 160));
+        s.fill_path(&path);
+    }
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let second = v
+        .render_with_bands(&d, &q, size, b, true, |s, w, h, c| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crossing(s, w, h, c);
+        })
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(second.work, Work::Full);
+    let mut baseline = Viewport::new(&d, size.0, size.1).unwrap();
+    let reference = baseline.render(&d, &q, size, b, crossing).unwrap();
+    assert!(snapshot(&d, &q, &reference.texture) == snapshot(&d, &q, &second.texture));
     assert_ne!(first.slot, second.slot);
     assert_ne!(rgba, snapshot(&d, &q, &second.texture));
-    v.idle_step(&d, &q, Some(1), draw);
+    v.idle_step(&d, &q, Some(1), crossing);
     let back = v
         .render(&d, &q, size, a, |_, _, _, _| panic!("unexpected redraw"))
         .unwrap();
@@ -237,9 +261,9 @@ pub fn viewport_returns(backend: Backend) {
         zoom: b.zoom + 1e-9,
         ..b
     };
-    assert!(!v.render(&d, &q, size, near, draw).unwrap().reused);
+    assert!(!v.render(&d, &q, size, near, crossing).unwrap().reused);
     v.invalidate_region(Rect::new(20., 20., 30., 30.));
-    assert!(!v.render(&d, &q, size, a, draw).unwrap().reused);
+    assert!(!v.render(&d, &q, size, a, crossing).unwrap().reused);
     let key = (0, false);
     assert!(
         v.images()
@@ -251,7 +275,7 @@ pub fn viewport_returns(backend: Backend) {
         .upload(&d, &q, key, (2, 2), &[0; 16], None)
         .unwrap();
     assert!(v.images().get((0, true)).is_none());
-    let resized = v.render(&d, &q, (512, 384), a, draw).unwrap();
+    let resized = v.render(&d, &q, (512, 384), a, crossing).unwrap();
     assert!(!resized.reused);
     assert_eq!(resized.texture.width(), 512);
     assert_eq!(v.images().get(key), Some(mip));

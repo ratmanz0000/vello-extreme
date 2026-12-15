@@ -158,6 +158,22 @@ impl Viewport {
         c: Camera,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) -> Result<Presented, Error> {
+        self.render_with_bands(d, q, size, c, false, draw)
+    }
+
+    /// Allow two concurrent, overlapping draws on a full zoom miss. The
+    /// callback must draw the same image for every translated subviewport
+    /// with a 16 px guard. Disable for filters and viewport-relative paint.
+    /// Cold starts, cached returns and pans retain their normal paths.
+    pub fn render_with_bands(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        size: (u32, u32),
+        c: Camera,
+        allow_bands: bool,
+        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+    ) -> Result<Presented, Error> {
         if !c.valid() {
             return Err(Error::InvalidCamera);
         }
@@ -176,7 +192,12 @@ impl Viewport {
             if let Some(entry) = self.outputs.0.get_mut(slot) {
                 *entry = None;
             }
-            let work = self.renderer.render(d, q, target, c, draw)?;
+            let split =
+                allow_bands && !self.pressure && self.anchor.is_some_and(|a| a.zoom != c.zoom);
+            let work = self
+                .renderer
+                .frame(d, q, target, c, split, Some(draw))?
+                .ok_or(Error::Render)?;
             self.outputs.rendered(slot, c);
             work
         };

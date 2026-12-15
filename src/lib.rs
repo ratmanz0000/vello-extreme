@@ -6,6 +6,7 @@ mod backend;
 #[cfg(feature = "wgpu30")]
 mod color_matrix;
 mod composite;
+mod full;
 #[cfg(feature = "wgpu30")]
 pub mod viewport;
 #[cfg(feature = "wgpu30")]
@@ -188,7 +189,7 @@ pub struct MapRenderer {
     neighborhood: Option<(Camera, tiles::Guard, Camera, Texture)>,
     spare: u64,
     full: backend::Raster,
-    scene: Scene,
+    scene: Option<Scene>,
     tiles: tiles::Cache,
     anchors: anchors::Anchors,
     w: u16,
@@ -212,7 +213,7 @@ impl MapRenderer {
                 - 4 * (limit as u64 * (u64::from(side) + 4).pow(2)
                     + cap as u64 * u64::from(width) * u64::from(height)),
             full,
-            scene: Scene::new(w, h),
+            scene: None,
             tiles: tiles::Cache::new(d, t, side, limit, o.workers.min(2)),
             anchors: anchors::Anchors::new(cap),
             w,
@@ -225,7 +226,7 @@ impl MapRenderer {
     pub fn compact_idle(&mut self) {
         self.neighborhood = None;
         self.anchors.retain_current();
-        self.scene = Scene::new(self.w, self.h);
+        self.scene = None;
         self.tiles.compact();
         self.full.compact();
     }
@@ -234,7 +235,9 @@ impl MapRenderer {
         self.neighborhood = None;
         self.tiles.clear();
         self.anchors.clear();
-        self.scene.reset();
+        if let Some(scene) = self.scene.as_mut() {
+            scene.reset();
+        }
     }
     /// Pass the union of old and new painted bounds, including strokes and effects.
     /// World coordinates must follow screen axis directions before uniform zoom.
@@ -396,7 +399,8 @@ impl MapRenderer {
         c: Camera,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) -> Result<Work, Error> {
-        self.frame(d, q, t, c, Some(draw))?.ok_or(Error::Render)
+        self.frame(d, q, t, c, false, Some(draw))?
+            .ok_or(Error::Render)
     }
     /// Submit only if every pixel is cached. A miss returns None without
     /// submitting any commands or changing the target. Schedule prefetch or
@@ -408,7 +412,7 @@ impl MapRenderer {
         t: &Texture,
         c: Camera,
     ) -> Result<Option<Work>, Error> {
-        self.frame(d, q, t, c, None::<fn(&mut Scene, u16, u16, Camera)>)
+        self.frame(d, q, t, c, false, None::<fn(&mut Scene, u16, u16, Camera)>)
     }
     fn frame(
         &mut self,
@@ -416,6 +420,7 @@ impl MapRenderer {
         q: &Queue,
         t: &Texture,
         c: Camera,
+        allow_bands: bool,
         draw: Option<impl Fn(&mut Scene, u16, u16, Camera) + Sync>,
     ) -> Result<Option<Work>, Error> {
         self.check(t, c)?;
@@ -475,11 +480,8 @@ impl MapRenderer {
             }
         } else {
             let Some(draw) = draw else { return Ok(None) };
-            self.scene.reset();
-            draw(&mut self.scene, self.w, self.h, c);
-            self.full.render(&self.scene, d, q, &mut enc, t)?;
-            self.anchors.store(d, &mut enc, t, c);
-            Work::Full
+            self.submit_full(d, q, t, c, enc, allow_bands, draw)?;
+            return Ok(Some(Work::Full));
         };
         q.submit([enc.finish()]);
         Ok(Some(work))
