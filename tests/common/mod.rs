@@ -228,6 +228,57 @@ pub fn viewport_returns(backend: Backend) {
             .unwrap();
         assert_eq!(frame.reused, expected);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use vello_extreme::peniko::{Blob, FontData};
+        let data = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap();
+        let font = FontData::new(Blob::new(std::sync::Arc::new(data)), 0);
+        let mut view = Viewport::new(&d, size.0, size.1).unwrap();
+        let mut reference = None;
+        for offset in [0., 16., 32., 0.] {
+            let camera = Camera { x: offset, ..a };
+            let frame = view
+                .render_atlas(&d, &q, size, camera, |scene, res, _, _, cam| {
+                    scene.set_transform(Affine::translate((cam.x, 0.)));
+                    scene.set_paint(Color::from_rgba8(190, 30, 60, 160));
+                    scene
+                        .glyph_run(res, &font)
+                        .font_size(32.)
+                        .hint(false)
+                        .atlas_cache(true)
+                        .fill_glyphs(
+                            [glifo::Glyph {
+                                id: 36,
+                                x: 32.,
+                                y: 64.,
+                            }]
+                            .into_iter(),
+                        )
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!frame.reused);
+            let pixels = snapshot(&d, &q, &frame.texture);
+            let mut ink = Vec::new();
+            for (i, p) in pixels.chunks_exact(4).enumerate() {
+                if p[3] == 0 {
+                    continue;
+                }
+                assert!(p[3] <= 161);
+                let x = i % size.0 as usize;
+                let y = i / size.0 as usize;
+                assert!((40..=65).contains(&y));
+                ink.push((x.checked_sub(offset as usize).unwrap(), y, p.to_vec()));
+            }
+            assert!(ink.len() > 50);
+            assert!(
+                ink.iter()
+                    .any(|(_, _, p)| p[3] >= 158 && p[0] > p[2] && p[2] > p[1])
+            );
+            assert_eq!(&ink, reference.get_or_insert_with(|| ink.clone()));
+        }
+    }
     let first = v.render(&d, &q, size, a, crossing).unwrap();
     assert!(!first.reused);
     let rgba = snapshot(&d, &q, &first.texture);

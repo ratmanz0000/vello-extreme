@@ -25,6 +25,7 @@ vello_common30 = { package = "vello_common", version = "=0.5.0", default-feature
 wgpu30 = { package = "wgpu", version = "30", default-features = false, features = ["std", "wgsl"], optional = true }
 
 [dev-dependencies]
+glifo = { version = "=0.6.0", default-features = false, features = ["std"] }
 pollster = "0.4"
 
 [profile.release.package.naga]
