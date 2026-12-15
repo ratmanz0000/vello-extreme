@@ -248,6 +248,19 @@ pub fn viewport_returns(backend: Backend) {
     let mut baseline = Viewport::new(&d, size.0, size.1).unwrap();
     let reference = baseline.render(&d, &q, size, b, crossing).unwrap();
     assert!(snapshot(&d, &q, &reference.texture) == snapshot(&d, &q, &second.texture));
+    {
+        let mut cold = Viewport::new(&d, size.0, size.1).unwrap();
+        cold.set_cold_bands(true);
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let split = cold
+            .render_with_bands(&d, &q, size, a, true, |s, w, h, c| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crossing(s, w, h, c);
+            })
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(rgba == snapshot(&d, &q, &split.texture));
+    }
     assert_ne!(first.slot, second.slot);
     assert_ne!(rgba, snapshot(&d, &q, &second.texture));
     v.idle_step(&d, &q, Some(1), crossing);

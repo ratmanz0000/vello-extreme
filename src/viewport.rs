@@ -62,6 +62,7 @@ pub struct Viewport {
     anchor: Option<Camera>,
     idle: Option<(Camera, (f64, f64))>,
     pressure: bool,
+    cold_bands: bool,
     images: ImagePyramid,
 }
 
@@ -76,6 +77,7 @@ impl Viewport {
             anchor: None,
             idle: None,
             pressure: false,
+            cold_bands: false,
             images: ImagePyramid::default(),
         })
     }
@@ -161,10 +163,16 @@ impl Viewport {
         self.render_with_bands(d, q, size, c, false, draw)
     }
 
+    /// Also allow parallel bands on the first frame after creation or reset.
+    /// The caller must still opt into band-safe drawing on every render.
+    pub fn set_cold_bands(&mut self, enabled: bool) {
+        self.cold_bands = enabled;
+    }
+
     /// Allow two concurrent, overlapping draws on a full zoom miss. The
     /// callback must draw the same image for every translated subviewport
     /// with a 16 px guard. Disable for filters and viewport-relative paint.
-    /// Cold starts, cached returns and pans retain their normal paths.
+    /// Cold starts use one scene unless explicitly enabled via set_cold_bands.
     pub fn render_with_bands(
         &mut self,
         d: &Device,
@@ -192,8 +200,9 @@ impl Viewport {
             if let Some(entry) = self.outputs.0.get_mut(slot) {
                 *entry = None;
             }
-            let split =
-                allow_bands && !self.pressure && self.anchor.is_some_and(|a| a.zoom != c.zoom);
+            let split = allow_bands
+                && !self.pressure
+                && self.anchor.map_or(self.cold_bands, |a| a.zoom != c.zoom);
             let work = self
                 .renderer
                 .frame(d, q, target, c, split, Some(draw))?
