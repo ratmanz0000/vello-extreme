@@ -106,7 +106,7 @@ fn end(e: PathEl) -> Point {
 
 // Convex hull containment bounds the whole curve, including between nodes.
 // Reject folds so a reversal cannot lose its join. Stop on the first violation.
-fn error2(a: Point, b: Point, els: &[PathEl], eps: f64) -> f64 {
+pub(crate) fn error2(a: Point, b: Point, els: &[PathEl], eps: f64) -> f64 {
     let v = b - a;
     let vv = v.hypot2();
     if vv <= 0. {

@@ -60,6 +60,58 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && a.y0 <= b.y1 && a.x1 >= b.x0 && a.y1 >= b.y0
 }
 const BLOCK: usize = 32;
+#[derive(Default)]
+struct RoadLevels {
+    round: std::sync::OnceLock<[Option<BezPath>; 3]>,
+    thin: [std::sync::OnceLock<Option<BezPath>>; 3],
+}
+
+// Require every control edge to advance inside the same narrow cone.
+// A subpixel road then has no long miter spikes. Keep both end tangents.
+fn thin_level(path: &BezPath, limit: f64) -> Option<BezPath> {
+    let (first, rest) = path.elements().split_first()?;
+    let PathEl::MoveTo(mut p) = *first else {
+        return None;
+    };
+    let axis = end(*rest.last()?)? - p;
+    let mut edge = |q: Point| {
+        let v = q - p;
+        p = q;
+        let forward = v.dot(axis);
+        forward > 0. && v.cross(axis).abs() <= forward * 0.35
+    };
+    for &el in rest {
+        if !match el {
+            PathEl::LineTo(q) => edge(q),
+            PathEl::CurveTo(a, b, q) => edge(a) && edge(b) && edge(q),
+            _ => false,
+        } {
+            return None;
+        }
+    }
+    fn reduce(out: &mut BezPath, start: Point, els: &[PathEl], eps: f64) -> Option<()> {
+        let b = end(*els.last()?)?;
+        if crate::lod::error2(start, b, els, eps) <= eps * eps {
+            out.line_to(b);
+        } else if els.len() == 1 {
+            out.push(*els.first()?);
+        } else {
+            let (l, r) = els.split_at(els.len() / 2);
+            reduce(out, start, l, eps)?;
+            reduce(out, end(*l.last()?)?, r, eps)?;
+        }
+        (out.elements().len() <= 510).then_some(())
+    }
+    let (head, tail) = rest.split_first()?;
+    let (last, middle) = tail.split_last()?;
+    let mut out = BezPath::new();
+    out.push(*first);
+    out.push(*head);
+    reduce(&mut out, end(*head)?, middle, 0.0625 / limit)?;
+    out.push(*last);
+    (out.elements().len() * 2 <= path.elements().len()).then_some(out)
+}
+
 struct Blocks {
     pointer: usize,
     rects: Vec<Rect>,
@@ -108,7 +160,7 @@ pub struct Index<'a> {
     grids: [Grid; 2],
     words: usize,
     blocks: HashMap<usize, Blocks>,
-    roads: HashMap<usize, std::sync::OnceLock<[Option<BezPath>; 3]>>,
+    roads: HashMap<usize, RoadLevels>,
 }
 impl Index<'static> {
     /// Retain the immutable display list, including its original path allocations.
@@ -157,13 +209,13 @@ impl<'a> Index<'a> {
             }
         }
         // Assign slots in paint order, never by the order of parallel tile draws.
-        let mut budget = 65_536usize;
+        let mut budget = 524_288usize;
         let mut roads = HashMap::new();
         for (id, cmd) in cmds.iter().enumerate() {
             let n = cmd.path.elements().len();
             if n <= budget && n <= 8192 && blocks.contains_key(&id) {
                 budget -= n;
-                roads.insert(id, std::sync::OnceLock::new());
+                roads.insert(id, RoadLevels::default());
             }
         }
         Self {
@@ -241,6 +293,28 @@ impl<'a> Index<'a> {
             })
         })
     }
+    /// Solid, centered, flat-capped miter strokes no wider than one pixel.
+    pub fn thin_road_path(&self, id: usize, zoom: f64) -> Option<&BezPath> {
+        let cmd = self.commands().get(id)?;
+        let source = cmd.path();
+        let limits = [0.5, 1., 2.];
+        let Some(level) = limits
+            .iter()
+            .position(|&z| zoom > 0. && zoom <= z && cmd.stroke * zoom <= 1.)
+        else {
+            return Some(source);
+        };
+        let Some(slot) = self.roads.get(&id) else {
+            return Some(source);
+        };
+        Some(
+            slot.thin[level]
+                .get_or_init(|| thin_level(source, limits[level]))
+                .as_ref()
+                .unwrap_or(source),
+        )
+    }
+
     /// Shared page-space geometry for solid round open strokes only.
     /// Choose a single level for every tile of a frame. Dense paths keep
     /// their original block index rather than scanning a long substitute.
@@ -253,7 +327,7 @@ impl<'a> Index<'a> {
         let Some(slot) = self.roads.get(&id) else {
             return Some(source);
         };
-        let paths = slot.get_or_init(|| {
+        let paths = slot.round.get_or_init(|| {
             let lod = crate::Lod::roads(source);
             limits.map(|z| {
                 let path = lod.path(z);
@@ -294,6 +368,20 @@ impl<'a> Index<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thin_levels_keep_tangents_and_reject_sharp_turns() {
+        let mut road = BezPath::new();
+        road.move_to((0., 0.));
+        for i in 1..1500 {
+            road.line_to((i as f64, 0.));
+        }
+        let low = thin_level(&road, 1.).unwrap();
+        assert_eq!(low.elements().len(), 4);
+        assert_eq!(low.elements()[1], road.elements()[1]);
+        assert_eq!(low.elements().last(), road.elements().last());
+        road.line_to((1499., 12.));
+        assert!(thin_level(&road, 1.).is_none());
+    }
     #[test]
     fn road_levels_share_geometry_and_keep_fine_and_closed_paths() {
         let mut road = BezPath::new();
