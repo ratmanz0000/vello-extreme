@@ -457,6 +457,7 @@ impl Cache {
             self.pool.as_ref()
         };
         pipeline(pool, &pending, build, |(key, area), scene| {
+            let start = crate::full::clock();
             let mut scene = scene?;
             if draw.atlas() {
                 draw.record(
@@ -467,6 +468,7 @@ impl Cache {
                     Some((&mut self.renderer, d, q)),
                 )?;
             }
+            let recorded = crate::full::us(start);
             let tex = if self.tiles.len() < self.limit {
                 d.create_texture(&TextureDescriptor {
                     label: Some("Retained map tile"),
@@ -494,9 +496,22 @@ impl Cache {
                 self.tiles.swap_remove(i).tex
             };
             // Vello stages writes to shared buffers. Submit each miss before reusing them.
+            let allocated = crate::full::us(start);
             let mut cmd = d.create_command_encoder(&Default::default());
             self.renderer.render(&scene, d, q, &mut cmd, &tex)?;
-            q.submit([cmd.finish()]);
+            let encoded = crate::full::us(start);
+            let commands = cmd.finish();
+            let finished = crate::full::us(start);
+            q.submit([commands]);
+            if start.is_some() {
+                eprintln!(
+                    "extreme tile camera={c:?} record_us={recorded} alloc_us={} encode_us={} finish_us={} submit_us={}",
+                    allocated - recorded,
+                    encoded - allocated,
+                    finished - encoded,
+                    crate::full::us(start) - finished,
+                );
+            }
             copy(key, &tex, area);
             self.tiles.push(Tile {
                 key,

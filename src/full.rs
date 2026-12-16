@@ -7,7 +7,7 @@ use crate::{
 };
 use std::time::Instant;
 
-fn clock() -> Option<Instant> {
+pub(super) fn clock() -> Option<Instant> {
     #[cfg(target_arch = "wasm32")]
     return None;
     #[cfg(not(target_arch = "wasm32"))]
@@ -19,7 +19,7 @@ fn clock() -> Option<Instant> {
     }
 }
 
-fn us(start: Option<Instant>) -> u128 {
+pub(super) fn us(start: Option<Instant>) -> u128 {
     start.map_or(0, |t| t.elapsed().as_micros())
 }
 

@@ -449,6 +449,31 @@ impl MapRenderer {
             }
         }
         let work = if let Some(r) = self.anchors.select(t, c) {
+            if r.damage.is_none()
+                && wide_pan(r.area.area(), self.w, self.h)
+                && let Some(paint) = draw.as_ref()
+                && paint.atlas()
+            {
+                // Probe using a separate encoder. Never submit partial copies
+                // if the full viewport is cheaper than a cold strip.
+                let mut probe = d.create_command_encoder(&Default::default());
+                let (hits, misses) = self.tiles.render(
+                    d,
+                    q,
+                    t,
+                    &mut probe,
+                    c,
+                    Some(r),
+                    tiles::Mode::Cached,
+                    paint,
+                )?;
+                drop(probe);
+                if cold_strip(hits, misses) {
+                    let Some(draw) = draw else { return Ok(None) };
+                    self.submit_full(d, q, t, c, enc, allow_bands, draw)?;
+                    return Ok(Some(Work::Full));
+                }
+            }
             self.anchors.restore(&mut enc, t, c, r);
             let exact = r.area.width() == self.w as f64 && r.area.height() == self.h as f64;
             if exact && r.damage.is_none() {
@@ -495,6 +520,16 @@ impl MapRenderer {
         Ok(Some(work))
     }
 }
+// Atlas misses serialize scene recording and a GPU submission per tile.
+// Keep small strips and warm pans on the incremental path.
+fn wide_pan(overlap: f64, width: u16, height: u16) -> bool {
+    overlap * 3. <= 2. * f64::from(width) * f64::from(height)
+}
+
+fn cold_strip(hits: usize, misses: usize) -> bool {
+    hits == 0 && misses >= 4
+}
+
 fn valid(t: &Texture) -> bool {
     t.format() == TextureFormat::Rgba8Unorm
         && t.dimension() == wgpu::TextureDimension::D2
@@ -508,6 +543,16 @@ fn valid(t: &Texture) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_atlas_pan_avoids_serial_submissions_only_for_large_strips() {
+        let overlap = |dx: i32| f64::from(1109 - dx) * 617.;
+        assert!(wide_pan(overlap(419), 1109, 617));
+        assert!(!wide_pan(overlap(93), 1109, 617));
+        assert!(cold_strip(0, 4));
+        assert!(!cold_strip(1, 4));
+        assert!(!cold_strip(0, 3));
+    }
+
     #[test]
     fn budget_and_density() {
         let opts = Options::default();
