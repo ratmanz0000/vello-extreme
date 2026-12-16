@@ -28,9 +28,9 @@ impl Grid {
             f(r.y1, bounds.y0, bounds.height()),
         ]
     }
-    fn insert(&mut self, bounds: Rect, rect: Rect, id: usize) -> bool {
+    fn insert(&mut self, bounds: Rect, rect: Rect, id: usize, max_cells: usize) -> bool {
         let [x, y, u, v] = self.span(bounds, rect);
-        if (u - x + 1) * (v - y + 1) > 16 {
+        if (u - x + 1) * (v - y + 1) > max_cells {
             return false;
         }
         let word = id / 64;
@@ -187,35 +187,24 @@ impl<'a> Index<'a> {
             .inflate(1., 1.);
         let mut grids = [Grid::new(64), Grid::new(8)];
         let mut blocks = HashMap::new();
-        for (id, c) in cmds.iter().enumerate() {
-            let b = padded(c);
-            if !grids[0].insert(bounds, b, id) {
-                let [x, y, u, v] = grids[1].span(bounds, b);
-                if (u - x + 1) * (v - y + 1) > 16 {
-                    // Extremely large bounds occur rarely. Use a sparse list of blocks per cell.
-                    for j in y..=v {
-                        for i in x..=u {
-                            grids[1].cells[j * 8 + i].push((id / 64, 1u64 << (id % 64)));
-                        }
-                    }
-                } else {
-                    grids[1].insert(bounds, b, id);
-                }
-            }
-            if c.stroke > 0. && c.path.elements().len() >= 1000 {
-                if let Some(b) = Blocks::new(&c.path) {
-                    blocks.insert(id, b);
-                }
-            }
-        }
         // Assign slots in paint order, never by the order of parallel tile draws.
         let mut budget = 524_288usize;
         let mut roads = HashMap::new();
-        for (id, cmd) in cmds.iter().enumerate() {
-            let n = cmd.path.elements().len();
-            if n <= budget && n <= 8192 && blocks.contains_key(&id) {
-                budget -= n;
-                roads.insert(id, RoadLevels::default());
+        for (id, c) in cmds.iter().enumerate() {
+            let b = padded(c);
+            if !grids[0].insert(bounds, b, id, 16) {
+                // The coarse grid accepts every span, still packing 64 ids per word.
+                grids[1].insert(bounds, b, id, usize::MAX);
+            }
+            let n = c.path.elements().len();
+            if c.stroke > 0. && n >= 1000 {
+                if let Some(b) = Blocks::new(&c.path) {
+                    blocks.insert(id, b);
+                    if n <= budget && n <= 8192 {
+                        budget -= n;
+                        roads.insert(id, RoadLevels::default());
+                    }
+                }
             }
         }
         Self {
@@ -270,10 +259,14 @@ impl<'a> Index<'a> {
                 let [x, y, u, v] = grid.span(self.bounds, view);
                 for j in y..=v {
                     for cell in &grid.cells[j * grid.side + x..=j * grid.side + u] {
-                        for &(word, bits) in cell {
-                            if word >= start {
-                                mask[word - start] |= bits;
-                            }
+                        // Words follow paint order. Skip the immutable prefix once per cell.
+                        let skip = if start == 0 {
+                            0
+                        } else {
+                            cell.partition_point(|&(word, _)| word < start)
+                        };
+                        for &(word, bits) in cell.iter().skip(skip) {
+                            mask[word - start] |= bits;
                         }
                     }
                 }
@@ -513,6 +506,26 @@ fn streaming_skips_partial_and_whole_words() {
             idx.query_from(Rect::new(-1., -1., 2., 2.), start)
                 .eq(start..135)
         );
+    }
+}
+
+#[test]
+fn page_sized_commands_share_coarse_words_in_paint_order() {
+    let cmds: Vec<_> = (0..135)
+        .map(|_| {
+            let mut path = BezPath::new();
+            path.move_to((0., 0.));
+            path.line_to((100., 100.));
+            Cmd::new(path, 0.).unwrap()
+        })
+        .collect();
+    let idx = Index::new(&cmds);
+    for cell in &idx.grids[1].cells {
+        assert_eq!(cell.as_slice(), &[(0, u64::MAX), (1, u64::MAX), (2, 127)]);
+    }
+    let view = Rect::new(50., 50., 51., 51.);
+    for first in [0, 63, 64, 127, 128, 134, 135] {
+        assert!(idx.query_from(view, first).eq(first..135));
     }
 }
 

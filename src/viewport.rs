@@ -16,6 +16,17 @@ impl OutputViews {
         self.0.get(slot) == Some(&Some(camera))
     }
 
+    // Repeating the front camera must not overwrite the other zoom level.
+    // Leave the opposite slot available for the next actual GPU write.
+    fn select(&self, next: usize, camera: Camera) -> (usize, bool) {
+        let front = next ^ 1;
+        if self.matches(front, camera) {
+            (front, true)
+        } else {
+            (next, self.matches(next, camera))
+        }
+    }
+
     fn rendered(&mut self, slot: usize, camera: Camera) {
         if let Some(entry) = self.0.get_mut(slot) {
             *entry = Some(camera);
@@ -35,6 +46,9 @@ fn exact_return_reuses_only_the_matching_output() {
     assert!(!views.matches(0, a));
     views.rendered(0, a);
     views.rendered(1, b);
+    assert_eq!(views.select(0, b), (1, true));
+    assert_eq!(views.select(0, a), (0, true));
+    assert_eq!(views.select(0, Camera { x: 1., ..a }), (0, false));
     assert!(views.matches(0, a));
     assert!(!views.matches(0, b));
     assert!(!views.matches(0, Camera { x: 1., ..a }));
@@ -229,9 +243,8 @@ impl Viewport {
             self.reset_views();
             self.next = 0;
         }
-        let slot = self.next;
+        let (slot, reused) = self.outputs.select(self.next, c);
         let target = self.targets.get(slot).ok_or(Error::InvalidTarget)?;
-        let reused = self.outputs.matches(slot, c);
         let work = if reused {
             Work::Restored
         } else {
@@ -257,7 +270,7 @@ impl Viewport {
             .anchor
             .filter(|a| a.zoom == c.zoom && (a.x - c.x).fract() == 0. && (a.y - c.y).fract() == 0.)
             .map(|a| (a, (c.x - a.x, c.y - a.y)));
-        self.next ^= 1;
+        self.next = slot ^ 1;
         Ok(Presented {
             texture: target.clone(),
             slot,
@@ -389,6 +402,8 @@ fn three_map_mips_fit_only_within_the_small_texture_budget() {
 /// (mip level, sharpened). Never share it between changed sources.
 #[derive(Default)]
 pub struct ImagePyramid {
+    // Only the pipeline is device-specific. Each mip supplies its own coefficients.
+    matrix_pass: Option<crate::MatrixPass>,
     entries: Vec<((u32, bool), Texture)>,
 }
 impl ImagePyramid {
@@ -428,6 +443,11 @@ impl ImagePyramid {
         {
             return None;
         }
+        // Reject invalid effects before staging the source pixels on the GPU.
+        let encoded = match matrices {
+            Some(chain) => Some(crate::MatrixPass::encode(chain)?),
+            None => None,
+        };
         let size = wgpu::Extent3d {
             width,
             height,
@@ -453,8 +473,10 @@ impl ImagePyramid {
             },
             size,
         );
-        let texture = if let Some(chain) = matrices {
-            crate::MatrixPass::new(device).apply(device, queue, &texture, chain)?
+        let texture = if let Some(data) = encoded {
+            self.matrix_pass
+                .get_or_insert_with(|| crate::MatrixPass::new(device))
+                .apply_encoded(device, queue, &texture, &data)?
         } else {
             texture
         };
@@ -570,9 +592,8 @@ impl Viewport {
             self.reset_views();
             self.next = 0;
         }
-        let slot = self.next;
+        let (slot, reused) = self.outputs.select(self.next, c);
         let target = self.targets.get(slot).ok_or(Error::InvalidTarget)?;
-        let reused = self.outputs.matches(slot, c);
         let mut work = Work::Restored;
         if !reused {
             *self.outputs.0.get_mut(slot).ok_or(Error::InvalidTarget)? = None;
@@ -599,7 +620,7 @@ impl Viewport {
             q.submit([enc.finish()]);
             self.outputs.rendered(slot, c);
         }
-        self.next ^= 1;
+        self.next = slot ^ 1;
         Ok(Presented {
             texture: target.clone(),
             slot,

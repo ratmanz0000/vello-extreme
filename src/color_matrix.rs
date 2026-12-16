@@ -67,7 +67,7 @@ impl MatrixPass {
         )
     }
 
-    fn encode(chain: &[ColorMatrix]) -> Option<Vec<u8>> {
+    pub(crate) fn encode(chain: &[ColorMatrix]) -> Option<Vec<u8>> {
         if chain.is_empty() || chain.len() > Self::LIMIT {
             return None;
         }
@@ -98,6 +98,16 @@ impl MatrixPass {
         source: &Texture,
         chain: &[ColorMatrix],
     ) -> Option<Texture> {
+        self.apply_encoded(device, queue, source, &Self::encode(chain)?)
+    }
+
+    pub(crate) fn apply_encoded(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        source: &Texture,
+        data: &[u8],
+    ) -> Option<Texture> {
         if source.format() != TextureFormat::Rgba8Unorm
             || source.sample_count() != 1
             || source.dimension() != wgpu::TextureDimension::D2
@@ -106,10 +116,10 @@ impl MatrixPass {
         {
             return None;
         }
-        let data = Self::encode(chain)?;
+
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Matrix coefficients"),
-            contents: &data,
+            contents: data,
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let output = device.create_texture(&wgpu::TextureDescriptor {

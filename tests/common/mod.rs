@@ -388,6 +388,12 @@ pub fn viewport_returns(backend: Backend) {
     }
     assert_ne!(first.slot, second.slot);
     assert_ne!(rgba, snapshot(&d, &q, &second.texture));
+    let repeated = v
+        .render(&d, &q, size, b, |_, _, _, _| panic!("duplicate camera"))
+        .unwrap();
+    assert!(repeated.reused);
+    assert_eq!(repeated.slot, second.slot);
+    assert_eq!(repeated.texture, second.texture);
     v.idle_step(&d, &q, Some(1), crossing);
     let back = v
         .render(&d, &q, size, a, |_, _, _, _| panic!("unexpected redraw"))
@@ -413,6 +419,12 @@ pub fn viewport_returns(backend: Backend) {
         .upload(&d, &q, key, (2, 2), &[0; 16], None)
         .unwrap();
     assert!(v.images().get((0, true)).is_none());
+    // A rejected replacement must not evict the displayed mip.
+    assert!(
+        v.images()
+            .upload(&d, &q, key, (2, 2), &[0; 16], Some(&[]))
+            .is_none()
+    );
     let resized = v.render(&d, &q, (512, 384), a, crossing).unwrap();
     assert!(!resized.reused);
     assert_eq!(resized.texture.width(), 512);
@@ -420,6 +432,19 @@ pub fn viewport_returns(backend: Backend) {
     assert_eq!(v.images().resident_levels(), 1);
     v.invalidate();
     assert!(v.images().get(key).is_none());
+    assert_eq!(v.images().resident_levels(), 0);
+    let pixels = [255, 0, 0, 255].repeat(64);
+    for (level, matrix, expected) in [
+        (0, vello_extreme::ColorMatrix::INVERT, [0, 255, 255, 255]),
+        (1, vello_extreme::ColorMatrix::IDENTITY, [255, 0, 0, 255]),
+    ] {
+        let image = v
+            .images()
+            .upload(&d, &q, (level, false), (64, 1), &pixels, Some(&[matrix]))
+            .unwrap();
+        assert_eq!(snapshot(&d, &q, &image), expected.repeat(64));
+    }
+    v.invalidate();
     assert_eq!(v.images().resident_levels(), 0);
     assert!(!v.render(&d, &q, (512, 384), a, draw).unwrap().reused);
 }
