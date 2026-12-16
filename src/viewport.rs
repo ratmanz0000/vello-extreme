@@ -62,6 +62,7 @@ pub struct Viewport {
     anchor: Option<Camera>,
     idle: Option<(Camera, (f64, f64))>,
     pressure: bool,
+    backend: Option<wgpu::Backend>,
     #[cfg(feature = "wgpu30")]
     atlas: bool,
     cold_bands: bool,
@@ -79,6 +80,7 @@ impl Viewport {
             anchor: None,
             idle: None,
             pressure: false,
+            backend: None,
             #[cfg(feature = "wgpu30")]
             atlas: false,
             cold_bands: false,
@@ -167,6 +169,12 @@ impl Viewport {
         self.render_with_bands(d, q, size, c, false, draw)
     }
 
+    /// Supply the backend of the adapter that owns this device. Omit to
+    /// preserve the default cross-backend scheduling policy.
+    pub fn set_backend(&mut self, backend: wgpu::Backend) {
+        self.backend = Some(backend);
+    }
+
     /// Also allow parallel bands on the first frame after creation or reset.
     /// The caller must still opt into band-safe drawing on every render.
     pub fn set_cold_bands(&mut self, enabled: bool) {
@@ -232,6 +240,7 @@ impl Viewport {
                 *entry = None;
             }
             let split = allow_bands
+                && allow_split(self.backend, draw.atlas(), self.cold_bands)
                 && !self.pressure
                 && self.anchor.map_or(self.cold_bands, |a| a.zoom != c.zoom);
             let work = self
@@ -298,7 +307,9 @@ impl Viewport {
             }
             self.pressure = pressure;
         }
-        if self.pressure {
+        // Keep memory compaction above active on GL. The speculative batch
+        // shares its context with presentation and cannot be interrupted.
+        if self.pressure || !allow_prefetch(self.backend) {
             return;
         }
         let Some(t) = self.targets.first() else {
@@ -313,6 +324,35 @@ impl Viewport {
             self.idle = Some((base, motion));
         }
     }
+}
+
+fn allow_prefetch(backend: Option<wgpu::Backend>) -> bool {
+    backend != Some(wgpu::Backend::Gl)
+}
+
+fn allow_split(backend: Option<wgpu::Backend>, atlas: bool, cold_bands: bool) -> bool {
+    match backend {
+        // Avoid switching between concurrent GL encoders sharing one context.
+        Some(wgpu::Backend::Gl) => false,
+        // When startup did not budget for a second atlas, keep using the
+        // warmed renderer instead of allocating a second one on a wheel event.
+        Some(wgpu::Backend::Vulkan) if atlas => cold_bands,
+        _ => true,
+    }
+}
+
+#[test]
+fn scheduling_respects_context_and_startup_atlas_budget() {
+    use wgpu::Backend::{Gl, Vulkan};
+    assert!(!allow_prefetch(Some(Gl)));
+    assert!(!allow_split(Some(Gl), true, true));
+    assert!(!allow_split(Some(Gl), false, false));
+    assert!(allow_prefetch(Some(Vulkan)));
+    assert!(!allow_split(Some(Vulkan), true, false));
+    assert!(allow_split(Some(Vulkan), true, true));
+    assert!(allow_split(Some(Vulkan), false, false));
+    assert!(allow_split(None, true, false));
+    assert!(allow_prefetch(None));
 }
 
 fn under_pressure(previous: bool, free: u64) -> bool {
