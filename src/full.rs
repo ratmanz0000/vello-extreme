@@ -81,7 +81,7 @@ impl MapRenderer {
         c: Camera,
         mut enc: CommandEncoder,
         allow_bands: bool,
-        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+        draw: impl crate::Draw,
     ) -> Result<(), Error> {
         let start = clock();
         let mut times = Stages::default();
@@ -119,31 +119,45 @@ impl MapRenderer {
                 view_formats: &[],
             });
             times.setup = us(start);
-            // The existing two tile workers build independent command lists.
-            // Serialize GPU writes to one scratch image and one backend.
+            // Each band uses one persistent backend. No additional
+            // atlas allocation is needed beyond the tile and full caches.
+            let front = std::sync::Mutex::new(&mut self.full);
+            let back = std::sync::Mutex::new(&mut self.tiles.renderer);
+            let lane = |band: Band| {
+                if draw.atlas() && band.origin != 0 {
+                    &back
+                } else {
+                    &front
+                }
+            };
             crate::tiles::pipeline(
                 Some(pool),
                 &bands,
                 |band| {
                     let before = us(start);
                     let mut scene = Scene::new(w, height);
-                    draw(
-                        &mut scene,
-                        w,
-                        height,
-                        Camera {
-                            y: c.y - f64::from(band.origin),
-                            ..c
-                        },
-                    );
-                    (scene, us(start) - before)
+                    let camera = Camera {
+                        y: c.y - f64::from(band.origin),
+                        ..c
+                    };
+                    if draw.atlas() {
+                        let mut r = lane(*band).lock().map_err(|_| Error::Render)?;
+                        draw.record(&mut scene, w, height, camera, Some((&mut **r, d, q)))?;
+                    } else {
+                        draw.record(&mut scene, w, height, camera, None)?;
+                    }
+                    Ok::<_, Error>((scene, us(start) - before))
                 },
-                |band, (scene, elapsed)| {
+                |band, result| {
+                    let (scene, elapsed) = result?;
                     times.bands += 1;
                     times.draw = times.draw.max(elapsed);
                     let before = us(start);
                     let mut cmd = d.create_command_encoder(&Default::default());
-                    self.full.render(&scene, d, q, &mut cmd, &scratch)?;
+                    lane(band)
+                        .lock()
+                        .map_err(|_| Error::Render)?
+                        .render(&scene, d, q, &mut cmd, &scratch)?;
                     let mut src = scratch.as_image_copy();
                     src.origin.y = band.skip.into();
                     let mut dst = t.as_image_copy();
@@ -174,7 +188,7 @@ impl MapRenderer {
             let scene = self.scene.get_or_insert_with(|| Scene::new(self.w, self.h));
             scene.reset();
             times.setup = us(start);
-            draw(scene, self.w, self.h, c);
+            draw.record(scene, self.w, self.h, c, Some((&mut self.full, d, q)))?;
             let drawn = us(start);
             times.draw = drawn - times.setup;
             self.full.render(scene, d, q, &mut enc, t)?;

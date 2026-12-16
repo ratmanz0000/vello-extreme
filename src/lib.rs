@@ -343,7 +343,7 @@ impl MapRenderer {
         c: Camera,
         guard: tiles::Guard,
         pack: bool,
-        draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
+        draw: impl Draw,
     ) -> Result<usize, Error> {
         self.check(t, c)?;
         let radius = guard.radius();
@@ -421,7 +421,7 @@ impl MapRenderer {
         t: &Texture,
         c: Camera,
         allow_bands: bool,
-        draw: Option<impl Fn(&mut Scene, u16, u16, Camera) + Sync>,
+        draw: Option<impl Draw>,
     ) -> Result<Option<Work>, Error> {
         self.check(t, c)?;
         let mut enc = d.create_command_encoder(&Default::default());
@@ -466,7 +466,7 @@ impl MapRenderer {
                         c,
                         Some(r),
                         tiles::Mode::Cached,
-                        &|_, _, _, _| {},
+                        &|_: &mut Scene, _, _, _| {},
                     )?;
                     if result.1 > 0 {
                         return Ok(None);
@@ -549,5 +549,55 @@ mod tests {
         let p = c.predict(Camera { x: 0., y: 60., ..c }, 100, 100).unwrap();
         assert_eq!((p.x, p.y), (125.25, 81.5));
         assert!(c.predict(Camera { zoom: 2., ..c }, 100, 100).is_none());
+    }
+}
+
+// Atlas scenes refer to slots in exactly one renderer. A plain scene
+// has no such dependency and can be recorded ahead of submission.
+trait Draw: Sync {
+    fn atlas(&self) -> bool {
+        false
+    }
+    fn record(
+        &self,
+        scene: &mut Scene,
+        w: u16,
+        h: u16,
+        c: Camera,
+        backend: Option<(&mut backend::Raster, &Device, &Queue)>,
+    ) -> Result<(), Error>;
+}
+impl<F: Fn(&mut Scene, u16, u16, Camera) + Sync> Draw for F {
+    fn record(
+        &self,
+        scene: &mut Scene,
+        w: u16,
+        h: u16,
+        c: Camera,
+        _: Option<(&mut backend::Raster, &Device, &Queue)>,
+    ) -> Result<(), Error> {
+        self(scene, w, h, c);
+        Ok(())
+    }
+}
+#[cfg(feature = "wgpu30")]
+struct Atlas<F>(F);
+#[cfg(feature = "wgpu30")]
+impl<F: Fn(&mut Scene, &mut Resources, u16, u16, Camera) -> Result<(), Error> + Sync> Draw
+    for Atlas<F>
+{
+    fn atlas(&self) -> bool {
+        true
+    }
+    fn record(
+        &self,
+        scene: &mut Scene,
+        w: u16,
+        h: u16,
+        c: Camera,
+        backend: Option<(&mut backend::Raster, &Device, &Queue)>,
+    ) -> Result<(), Error> {
+        let (r, d, q) = backend.ok_or(Error::Render)?;
+        (self.0)(scene, r.resources(d, q, w, h), w, h, c)
     }
 }

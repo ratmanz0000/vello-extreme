@@ -83,7 +83,7 @@ pub struct Cache {
     limit: usize,
     age: u64,
     tiles: Vec<Tile>,
-    renderer: Raster,
+    pub(super) renderer: Raster,
     pub(super) pool: Option<rayon::ThreadPool>,
 }
 fn span(origin: i64, length: u32, side: i64) -> std::ops::RangeInclusive<i64> {
@@ -340,7 +340,7 @@ impl Cache {
         c: Camera,
         skip: Option<Region>,
         mode: Mode,
-        draw: &(impl Fn(&mut Scene, u16, u16, Camera) + Sync),
+        draw: &impl crate::Draw,
     ) -> Result<(usize, usize), Error> {
         let s = self.side;
         let prefetch = matches!(mode, Mode::Prepare(_));
@@ -444,10 +444,29 @@ impl Cache {
         let side = (s + 4) as u16;
         let build = |(k, _): &(Key, Rect)| {
             let mut scene = Scene::new(side, side);
-            draw(&mut scene, side, side, k.camera(s));
-            scene
+            if !draw.atlas() {
+                draw.record(&mut scene, side, side, k.camera(s), None)?;
+            }
+            Ok::<_, Error>(scene)
         };
-        pipeline(self.pool.as_ref(), &pending, build, |(key, area), scene| {
+        // One shared tile atlas. Upload and submit each tile before
+        // requesting more slots, so eviction cannot race queued draws.
+        let pool = if draw.atlas() {
+            None
+        } else {
+            self.pool.as_ref()
+        };
+        pipeline(pool, &pending, build, |(key, area), scene| {
+            let mut scene = scene?;
+            if draw.atlas() {
+                draw.record(
+                    &mut scene,
+                    side,
+                    side,
+                    key.camera(s),
+                    Some((&mut self.renderer, d, q)),
+                )?;
+            }
             let tex = if self.tiles.len() < self.limit {
                 d.create_texture(&TextureDescriptor {
                     label: Some("Retained map tile"),

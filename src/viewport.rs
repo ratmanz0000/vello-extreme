@@ -186,11 +186,36 @@ impl Viewport {
         allow_bands: bool,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) -> Result<Presented, Error> {
+        self.present(d, q, size, c, allow_bands, draw)
+    }
+
+    /// The callback must draw every translated tile using the supplied
+    /// resources only. Set allow_bands only for band-safe scenes.
+    pub fn render_atlas_with_bands(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        size: (u32, u32),
+        c: Camera,
+        allow_bands: bool,
+        draw: impl Fn(&mut Scene, &mut crate::Resources, u16, u16, Camera) -> Result<(), Error> + Sync,
+    ) -> Result<Presented, Error> {
+        self.present(d, q, size, c, allow_bands, crate::Atlas(draw))
+    }
+
+    fn present(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        size: (u32, u32),
+        c: Camera,
+        allow_bands: bool,
+        draw: impl crate::Draw,
+    ) -> Result<Presented, Error> {
         if !c.valid() {
             return Err(Error::InvalidCamera);
         }
-        #[cfg(feature = "wgpu30")]
-        self.switch_atlas(false);
+        self.switch_atlas(draw.atlas());
         if size != (self.renderer.w.into(), self.renderer.h.into()) {
             (self.targets, self.renderer) = Self::allocate(d, size.0, size.1)?;
             self.reset_views();
@@ -244,6 +269,24 @@ impl Viewport {
         free: Option<u64>,
         draw: impl Fn(&mut Scene, u16, u16, Camera) + Sync,
     ) {
+        self.idle_draw(d, q, free, draw)
+    }
+
+    /// Predict only tiles matching the current atlas mode.
+    pub fn idle_step_atlas(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        free: Option<u64>,
+        draw: impl Fn(&mut Scene, &mut crate::Resources, u16, u16, Camera) -> Result<(), Error> + Sync,
+    ) {
+        self.idle_draw(d, q, free, crate::Atlas(draw))
+    }
+
+    fn idle_draw(&mut self, d: &Device, q: &Queue, free: Option<u64>, draw: impl crate::Draw) {
+        if self.atlas != draw.atlas() {
+            return;
+        }
         let Some((base, motion)) = self.idle.take() else {
             return;
         };
@@ -261,12 +304,11 @@ impl Viewport {
         let Some(t) = self.targets.first() else {
             return;
         };
-        let batch = if motion == (0., 0.) {
-            self.renderer.stage_pan(d, q, t, base, 64, draw)
-        } else {
-            self.renderer
-                .prepare_pan_directional(d, q, t, base, 320, motion, draw)
-        };
+        let pack = motion != (0., 0.);
+        let guard = crate::tiles::Guard::new(if pack { 320 } else { 64 }, motion);
+        let batch = self
+            .renderer
+            .prepare_guard(d, q, t, base, guard, pack, draw);
         if matches!(batch,Ok(n) if n>0) {
             self.idle = Some((base, motion));
         }

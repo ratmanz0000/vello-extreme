@@ -234,6 +234,63 @@ pub fn viewport_returns(backend: Backend) {
         let data = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap();
         let font = FontData::new(Blob::new(std::sync::Arc::new(data)), 0);
         let mut view = Viewport::new(&d, size.0, size.1).unwrap();
+        // One glyph crosses the horizontal band cut. A second enters
+        // through the exposed pan strip. Compare with standalone frames.
+        let letters =
+            |scene: &mut Scene, res: &mut vello_extreme::Resources, _: u16, _: u16, cam: Camera| {
+                scene.set_transform(Affine::translate((cam.x, cam.y)));
+                scene.set_paint(Color::from_rgba8(190, 30, 60, 160));
+                scene
+                    .glyph_run(res, &font)
+                    .font_size(32.)
+                    .hint(false)
+                    .atlas_cache(true)
+                    .fill_glyphs(
+                        [
+                            glifo::Glyph {
+                                id: 36,
+                                x: 32.,
+                                y: 204.,
+                            },
+                            glifo::Glyph {
+                                id: 36,
+                                x: -24.,
+                                y: 204.,
+                            },
+                        ]
+                        .into_iter(),
+                    )
+                    .unwrap();
+                Ok::<_, vello_extreme::Error>(())
+            };
+        let mut tiled = Viewport::new(&d, size.0, size.1).unwrap();
+        tiled.set_cold_bands(true);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        for (x, expected) in [(0., 2), (32., 0), (48., 0), (0., 0)] {
+            let camera = Camera { x, ..a };
+            let mut fresh = Viewport::new(&d, size.0, size.1).unwrap();
+            let full = fresh.render_atlas(&d, &q, size, camera, &letters).unwrap();
+            let frame = tiled
+                .render_atlas_with_bands(&d, &q, size, camera, true, |s, r, w, h, c| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    letters(s, r, w, h, c)
+                })
+                .unwrap();
+            let n = calls.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if x == 0. {
+                assert_eq!(n, expected);
+            }
+            if x == 32. {
+                assert!(matches!(frame.work,Work::Tiles{misses,..} if misses>0));
+            }
+            if x == 48. {
+                assert!(matches!(frame.work,Work::Tiles{hits,..} if hits>0));
+                assert_eq!(n, 0);
+            }
+            assert!(snapshot(&d, &q, &frame.texture) == snapshot(&d, &q, &full.texture));
+        }
+        tiled.idle_step_atlas(&d, &q, None, &letters);
+        drop(tiled);
         let mut reference = None;
         for offset in [0., 16., 32., 0.] {
             let camera = Camera { x: offset, ..a };
