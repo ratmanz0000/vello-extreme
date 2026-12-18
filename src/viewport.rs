@@ -123,25 +123,47 @@ impl Viewport {
     }
 
     fn make_targets(device: &wgpu::Device, width: u32, height: u32) -> [wgpu::Texture; 2] {
-        std::array::from_fn(|_| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Vello Extreme canvas"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
+        std::array::from_fn(|_| Self::make_target(device, width, height))
+    }
+
+    fn make_target(device: &Device, width: u32, height: u32) -> Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Vello Extreme canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         })
+    }
+
+    /// The caller can preserve a live texture without a GPU copy.
+    pub const DETACH_OUTPUT: bool = true;
+
+    /// Freeze a presented output for an external owner. Only the matching
+    /// slot changes identity. The caller must use the viewport's device and
+    /// refresh its binding when the slot is next presented.
+    pub fn detach_output(&mut self, device: &Device, texture: &Texture) -> bool {
+        let Some((target, camera)) = self
+            .targets
+            .iter_mut()
+            .zip(&mut self.outputs.0)
+            .find(|(target, _)| **target == *texture)
+        else {
+            return false;
+        };
+        *target = Self::make_target(device, target.width(), target.height());
+        *camera = None;
+        true
     }
 
     /// Detach for low-level rendering. Consuming the viewport prevents stale output hits.
@@ -154,21 +176,32 @@ impl Viewport {
         &mut self.images
     }
 
-    fn reset_views(&mut self) {
+    fn reset_views(&mut self, reason: &'static str) {
+        if crate::full::clock().is_some() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "extreme reset reason={reason} backend={:?} atlas={} pressure={} previous={:?}",
+                self.backend,
+                self.atlas,
+                self.pressure,
+                self.anchor
+            );
+        }
         self.outputs = OutputViews::default();
         self.anchor = None;
         self.idle = None;
     }
 
     pub fn invalidate(&mut self) {
-        self.reset_views();
+        self.reset_views("invalidate");
         self.renderer.invalidate();
         self.images = ImagePyramid::default();
     }
 
     /// Invalidate the affected vectors, retaining independent background mips.
     pub fn invalidate_region(&mut self, bounds: crate::kurbo::Rect) {
-        self.reset_views();
+        self.reset_views("damage");
         self.renderer.invalidate_region(bounds);
     }
 
@@ -240,7 +273,7 @@ impl Viewport {
         self.switch_atlas(draw.atlas());
         if size != (self.renderer.w.into(), self.renderer.h.into()) {
             (self.targets, self.renderer) = Self::allocate(d, size.0, size.1)?;
-            self.reset_views();
+            self.reset_views("resize");
             self.next = 0;
         }
         let (slot, reused) = self.outputs.select(self.next, c);
@@ -264,6 +297,17 @@ impl Viewport {
             work
         };
         if work == Work::Full {
+            if crate::full::clock().is_some() {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "extreme full output backend={:?} size={size:?} atlas={} pressure={} slot={slot} previous={:?} camera={c:?}",
+                    self.backend,
+                    self.atlas,
+                    self.pressure,
+                    self.anchor
+                );
+            }
             self.anchor = Some(c);
         }
         self.idle = self
@@ -567,7 +611,7 @@ mod tests {
 impl Viewport {
     fn switch_atlas(&mut self, enabled: bool) {
         if self.atlas != enabled {
-            self.reset_views();
+            self.reset_views("atlas_switch");
             self.renderer.invalidate();
             self.atlas = enabled;
         }
@@ -589,7 +633,7 @@ impl Viewport {
         self.switch_atlas(true);
         if size != (self.renderer.w.into(), self.renderer.h.into()) {
             (self.targets, self.renderer) = Self::allocate(d, size.0, size.1)?;
-            self.reset_views();
+            self.reset_views("resize");
             self.next = 0;
         }
         let (slot, reused) = self.outputs.select(self.next, c);

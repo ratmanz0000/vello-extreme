@@ -228,6 +228,25 @@ pub fn viewport_returns(backend: Backend) {
             .unwrap();
         assert_eq!(frame.reused, expected);
     }
+    let render = |v: &mut Viewport, camera| {
+        v.render_atlas(&d, &q, size, camera, |s, _, w, h, c| {
+            crossing(s, w, h, c);
+            Ok(())
+        })
+        .unwrap()
+    };
+    let frozen = render(&mut v, b);
+    let pixels = snapshot(&d, &q, &frozen.texture);
+    assert!(v.detach_output(&d, &frozen.texture));
+    assert!(!v.detach_output(&d, &frozen.texture));
+    assert!(render(&mut v, a).reused);
+    let replacement = render(&mut v, b);
+    assert!(!replacement.reused);
+    assert_ne!(replacement.texture, frozen.texture);
+    assert_eq!(snapshot(&d, &q, &replacement.texture), pixels);
+    render(&mut v, Camera { x: 18., ..a });
+    render(&mut v, Camera { x: 20., ..a });
+    assert_eq!(snapshot(&d, &q, &frozen.texture), pixels);
     #[cfg(target_os = "linux")]
     {
         use vello_extreme::peniko::{Blob, FontData};
@@ -385,6 +404,17 @@ pub fn viewport_returns(backend: Backend) {
             .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert!(rgba == snapshot(&d, &q, &split.texture));
+        // Reuse scratch at a different zoom, then release it under memory
+        // pressure. Neither path may leave rows from the preceding frame.
+        let next = cold
+            .render_with_bands(&d, &q, size, b, true, crossing)
+            .unwrap();
+        assert_eq!(next.work, Work::Full);
+        assert!(snapshot(&d, &q, &next.texture) == snapshot(&d, &q, &reference.texture));
+        cold.idle_step(&d, &q, Some(1), crossing);
+        cold.invalidate();
+        let restored = cold.render(&d, &q, size, a, crossing).unwrap();
+        assert!(rgba == snapshot(&d, &q, &restored.texture));
     }
     assert_ne!(first.slot, second.slot);
     assert_ne!(rgba, snapshot(&d, &q, &second.texture));

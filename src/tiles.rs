@@ -6,9 +6,9 @@ use crate::wgpu::{
 use crate::{Camera, Error, Scene, anchors::Region, kurbo::Rect};
 use rayon::prelude::*;
 const PAD: i64 = 2;
-pub enum Mode {
-    Draw,
-    Cached,
+pub enum Mode<'a> {
+    Draw(&'a mut CommandEncoder),
+    Cached(&'a mut CommandEncoder),
     Prepare(Guard),
 }
 // Screen-space margins, ordered left/right and top/bottom. Translating the
@@ -86,6 +86,67 @@ pub struct Cache {
     pub(super) renderer: Raster,
     pub(super) pool: Option<rayon::ThreadPool>,
 }
+// Both planning and recording must use identical tile phases and damage masks.
+fn visit_tiles(
+    c: Camera,
+    (w, h): (u32, u32),
+    s: i64,
+    guard: Guard,
+    skip: Option<Region>,
+    mut visit: impl FnMut(Key, Rect),
+) {
+    let packing = guard.radius() > 0;
+    let (ox, oy) = (c.x.floor() as i64, c.y.floor() as i64);
+    let columns = guarded_span(ox, w, s, guard.x);
+    for y in guarded_span(oy, h, s, guard.y) {
+        for x in columns.clone() {
+            let l = ox + x * s;
+            let top = oy + y * s;
+            // The packed texture includes entire grid cells, even on an
+            // axis with zero requested margin. Clip only visible copies.
+            let dest = if packing {
+                Rect::new(l as f64, top as f64, (l + s) as f64, (top + s) as f64)
+            } else {
+                Rect::new(
+                    l.max(0) as f64,
+                    top.max(0) as f64,
+                    (l + s).min(w as i64) as f64,
+                    (top + s).min(h as i64) as f64,
+                )
+            };
+            let Some(area) = copy_area(dest, skip) else {
+                continue;
+            };
+            let key = Key {
+                zoom: c.zoom.to_bits(),
+                fx: (c.x - c.x.floor()).to_bits(),
+                fy: (c.y - c.y.floor()).to_bits(),
+                x,
+                y,
+            };
+            visit(key, area);
+        }
+    }
+}
+
+fn coverage(
+    c: Camera,
+    size: (u32, u32),
+    side: i64,
+    region: Region,
+    mut resident: impl FnMut(Key) -> bool,
+) -> (usize, usize) {
+    let (mut hits, mut misses) = (0, 0);
+    visit_tiles(c, size, side, Guard::default(), Some(region), |key, _| {
+        if resident(key) {
+            hits += 1;
+        } else {
+            misses += 1;
+        }
+    });
+    (hits, misses)
+}
+
 fn span(origin: i64, length: u32, side: i64) -> std::ops::RangeInclusive<i64> {
     (-origin).div_euclid(side)..=(i64::from(length) - 1 - origin).div_euclid(side)
 }
@@ -330,35 +391,50 @@ impl Cache {
                 == 0.
         });
     }
+    pub(super) fn strip_coverage(
+        &self,
+        c: Camera,
+        size: (u32, u32),
+        region: Region,
+    ) -> Result<(usize, usize), Error> {
+        let counts = coverage(c, size, self.side, region, |key| {
+            self.tiles.iter().any(|v| v.key == key)
+        });
+        if counts.0 + counts.1 > self.limit {
+            return Err(Error::Budget);
+        }
+        Ok(counts)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         d: &Device,
         q: &Queue,
         t: &Texture,
-        enc: &mut CommandEncoder,
         c: Camera,
         skip: Option<Region>,
-        mode: Mode,
+        mode: Mode<'_>,
         draw: &impl crate::Draw,
     ) -> Result<(usize, usize), Error> {
         let s = self.side;
-        let prefetch = matches!(mode, Mode::Prepare(_));
-        let guard = if let Mode::Prepare(r) = mode {
-            r
-        } else {
-            Guard::default()
+        // Prefetch never writes a viewport. Only allocate an encoder for
+        // an actual missing tile, not for a throwaway output copy.
+        let (mut output, guard, cached) = match mode {
+            Mode::Prepare(r) => (None, r, false),
+            Mode::Draw(enc) => (Some(enc), Guard::default(), false),
+            Mode::Cached(enc) => (Some(enc), Guard::default(), true),
         };
-        let packing = guard.radius() > 0;
+        let prefetch = output.is_none();
         let (ox, oy) = (c.x.floor() as i64, c.y.floor() as i64);
         let (w, h) = (t.width(), t.height());
         self.age = self.age.wrapping_add(1);
         let mut hits = 0;
         let mut pending = Vec::new();
         let mut blit = |key: Key, tex: &Texture, area: Rect| {
-            if prefetch {
+            let Some(enc) = output.as_deref_mut() else {
                 return;
-            }
+            };
             let (l, top) = (ox + key.x * s, oy + key.y * s);
             let mut src = tex.as_image_copy();
             src.origin = Origin3d {
@@ -385,47 +461,20 @@ impl Cache {
         let mut copy = |key, tex: &Texture, area| {
             copy_pieces(area, skip, |piece| blit(key, tex, piece));
         };
-        let columns = guarded_span(ox, w, s, guard.x);
-        for y in guarded_span(oy, h, s, guard.y) {
-            for x in columns.clone() {
-                let l = ox + x * s;
-                let top = oy + y * s;
-                // The packed texture includes entire grid cells, even on an
-                // axis with zero requested margin. Clip only visible copies.
-                let dest = if packing {
-                    Rect::new(l as f64, top as f64, (l + s) as f64, (top + s) as f64)
-                } else {
-                    Rect::new(
-                        l.max(0) as f64,
-                        top.max(0) as f64,
-                        (l + s).min(w as i64) as f64,
-                        (top + s).min(h as i64) as f64,
-                    )
-                };
-                let Some(area) = copy_area(dest, skip) else {
-                    continue;
-                };
-                let key = Key {
-                    zoom: c.zoom.to_bits(),
-                    fx: (c.x - c.x.floor()).to_bits(),
-                    fy: (c.y - c.y.floor()).to_bits(),
-                    x,
-                    y,
-                };
-                if let Some(tile) = self.tiles.iter_mut().find(|v| v.key == key) {
-                    tile.age = self.age;
-                    hits += 1;
-                    copy(key, &tile.tex, area);
-                } else {
-                    pending.push((key, area))
-                }
+        visit_tiles(c, (w, h), s, guard, skip, |key, area| {
+            if let Some(tile) = self.tiles.iter_mut().find(|v| v.key == key) {
+                tile.age = self.age;
+                hits += 1;
+                copy(key, &tile.tex, area);
+            } else {
+                pending.push((key, area))
             }
-        }
+        });
         if hits + pending.len() > self.limit {
             return Err(Error::Budget);
         }
         if prefetch {
-            if packing {
+            if guard.radius() > 0 {
                 pending.sort_by_key(|(_, a)| {
                     let dx = (-a.x1).max(a.x0 - f64::from(w)).max(0.);
                     let dy = (-a.y1).max(a.y0 - f64::from(h)).max(0.);
@@ -435,7 +484,7 @@ impl Cache {
             pending.truncate(2);
         }
         let misses = pending.len();
-        if matches!(mode, Mode::Cached) {
+        if cached {
             return Ok((hits, misses));
         }
         if misses == 0 {
@@ -526,6 +575,27 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strip_plan_counts_only_exposed_or_damaged_tiles() {
+        let c = Camera {
+            zoom: 1.,
+            x: 0.,
+            y: 0.,
+        };
+        let mut region = Region {
+            area: Rect::new(0., 0., 64., 128.),
+            damage: None,
+        };
+        let plan = |region| coverage(c, (128, 128), 64, region, |key| key.y == 0);
+        assert_eq!(plan(region), (1, 1));
+        region.damage = Some(Rect::new(4., 3., 11., 6.));
+        assert_eq!(plan(region), (2, 1));
+        region.area = Rect::new(0., 0., 128., 128.);
+        assert_eq!(plan(region), (1, 0));
+        region.damage = None;
+        assert_eq!(plan(region), (0, 0));
+    }
+
     #[test]
     fn reuse_requires_exact_phase_scale_and_coverage() {
         let c = Camera {

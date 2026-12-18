@@ -105,18 +105,22 @@ impl MapRenderer {
             // Never retain the cold frame's full command list alongside both bands.
             self.scene = None;
             let w = self.w;
-            let scratch = d.create_texture(&TextureDescriptor {
-                label: Some("Full view band"),
-                size: crate::wgpu::Extent3d {
-                    height: height.into(),
-                    ..t.size()
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: t.format(),
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                view_formats: &[],
+            // This renderer has immutable dimensions and format. Each copy
+            // precedes the next write on the same device queue.
+            let scratch = self.band_scratch.get_or_insert_with(|| {
+                d.create_texture(&TextureDescriptor {
+                    label: Some("Full view band"),
+                    size: crate::wgpu::Extent3d {
+                        height: height.into(),
+                        ..t.size()
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: t.format(),
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
             });
             times.setup = us(start);
             // Each band uses one persistent backend. No additional
@@ -153,11 +157,16 @@ impl MapRenderer {
                     times.bands += 1;
                     times.draw = times.draw.max(elapsed);
                     let before = us(start);
-                    let mut cmd = d.create_command_encoder(&Default::default());
+                    // Submit the first completed band before reusing scratch.
+                    // Append the anchor copy to the last band's encoder, in
+                    // completion order, regardless of its vertical position.
+                    let mut early = (times.bands < bands.len())
+                        .then(|| d.create_command_encoder(&Default::default()));
+                    let cmd = early.as_mut().unwrap_or(&mut enc);
                     lane(band)
                         .lock()
                         .map_err(|_| Error::Render)?
-                        .render(&scene, d, q, &mut cmd, &scratch)?;
+                        .render(&scene, d, q, cmd, scratch)?;
                     let mut src = scratch.as_image_copy();
                     src.origin.y = band.skip.into();
                     let mut dst = t.as_image_copy();
@@ -172,11 +181,13 @@ impl MapRenderer {
                     );
                     let encoded = us(start);
                     times.encode += encoded - before;
-                    let commands = cmd.finish();
-                    let finished = us(start);
-                    times.finish += finished - encoded;
-                    q.submit([commands]);
-                    times.submit += us(start) - finished;
+                    if let Some(cmd) = early {
+                        let commands = cmd.finish();
+                        let finished = us(start);
+                        times.finish += finished - encoded;
+                        q.submit([commands]);
+                        times.submit += us(start) - finished;
+                    }
                     Ok(())
                 },
             )?;
@@ -195,7 +206,7 @@ impl MapRenderer {
             times.encode = us(start) - drawn;
         }
 
-        // The anchor is published only after both disjoint copies were queued.
+        // The anchor is published only after both disjoint copies were recorded.
         let rendered = us(start);
         self.anchors.store(d, &mut enc, t, c);
         let anchored = us(start);

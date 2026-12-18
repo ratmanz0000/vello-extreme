@@ -66,6 +66,24 @@ impl Anchors {
             }
         }
     }
+    // Called only after select failed. Report the furthest matching stage.
+    pub(super) fn miss_reason(&self, b: Camera) -> &'static str {
+        let mut reason = if self.list.is_empty() {
+            "empty"
+        } else {
+            "zoom"
+        };
+        for a in &self.list {
+            if a.camera.zoom == b.zoom {
+                if (b.x - a.camera.x).fract() == 0. && (b.y - a.camera.y).fract() == 0. {
+                    return "no_overlap";
+                }
+                reason = "phase";
+            }
+        }
+        reason
+    }
+
     pub fn select(&mut self, t: &Texture, b: Camera) -> Option<Region> {
         let (i, r) = self
             .list
@@ -146,6 +164,7 @@ mod tests {
             x: 0.,
             y: 0.,
         };
+        assert_eq!(Anchors::new(2).miss_reason(view), "empty");
         let s = |x| overlap(Camera { x, ..view }, view, 100., 80.).map(|r| score(r, None));
         assert_eq!(s(0.), Some(8000));
         assert_eq!(s(9.), Some(7280));

@@ -187,6 +187,9 @@ fn layout(w: u32, h: u32, o: Options) -> Result<(u16, usize, usize), Error> {
 /// Retained map renderer for one device and viewport. Recreate on resize.
 pub struct MapRenderer {
     neighborhood: Option<(Camera, tiles::Guard, Camera, Texture)>,
+    // One fixed-size scratch slot shares the speculative texture budget.
+    #[cfg(feature = "wgpu30")]
+    band_scratch: Option<Texture>,
     spare: u64,
     full: backend::Raster,
     scene: Option<Scene>,
@@ -209,6 +212,8 @@ impl MapRenderer {
         let (w, h) = (width as u16, height as u16);
         Ok(Self {
             neighborhood: None,
+            #[cfg(feature = "wgpu30")]
+            band_scratch: None,
             spare: o.cache_bytes
                 - 4 * (limit as u64 * (u64::from(side) + 4).pow(2)
                     + cap as u64 * u64::from(width) * u64::from(height)),
@@ -225,6 +230,7 @@ impl MapRenderer {
     #[cfg(feature = "wgpu30")]
     pub fn compact_idle(&mut self) {
         self.neighborhood = None;
+        self.band_scratch = None;
         self.anchors.retain_current();
         self.scene = None;
         self.tiles.compact();
@@ -278,7 +284,6 @@ impl MapRenderer {
                 d,
                 q,
                 t,
-                &mut d.create_command_encoder(&Default::default()),
                 c,
                 Some(r),
                 tiles::Mode::Prepare(tiles::Guard::default()),
@@ -362,16 +367,9 @@ impl MapRenderer {
         {
             return Ok(0);
         }
-        let (_, n) = self.tiles.render(
-            d,
-            q,
-            t,
-            &mut d.create_command_encoder(&Default::default()),
-            c,
-            Some(r),
-            tiles::Mode::Prepare(guard),
-            &draw,
-        )?;
+        let (_, n) = self
+            .tiles
+            .render(d, q, t, c, Some(r), tiles::Mode::Prepare(guard), &draw)?;
         // A smaller guard for another pixel phase can use the tile cache
         // without evicting a larger packed neighborhood.
         if pack
@@ -383,6 +381,11 @@ impl MapRenderer {
             && let Some(center) = self.anchors.current()
         {
             self.neighborhood = None;
+            #[cfg(feature = "wgpu30")]
+            {
+                // Packing can consume all spare bytes.
+                self.band_scratch = None;
+            }
             self.neighborhood = self
                 .tiles
                 .pack(d, q, center, c, guard, self.spare)
@@ -454,22 +457,18 @@ impl MapRenderer {
                 && let Some(paint) = draw.as_ref()
                 && paint.atlas()
             {
-                // Probe using a separate encoder. Never submit partial copies
-                // if the full viewport is cheaper than a cold strip.
-                let mut probe = d.create_command_encoder(&Default::default());
-                let (hits, misses) = self.tiles.render(
-                    d,
-                    q,
-                    t,
-                    &mut probe,
-                    c,
-                    Some(r),
-                    tiles::Mode::Cached,
-                    paint,
-                )?;
-                drop(probe);
+                // Planning reads only metadata. Do not encode discarded copies
+                // or promote tiles in the LRU before the chosen path uses them.
+                let (hits, misses) = self.tiles.strip_coverage(c, (t.width(), t.height()), r)?;
                 if cold_strip(hits, misses) {
                     let Some(draw) = draw else { return Ok(None) };
+                    if full::clock().is_some() {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "extreme full reason=cold_strip camera={c:?} hits={hits} misses={misses} bands={allow_bands}"
+                        );
+                    }
                     self.submit_full(d, q, t, c, enc, allow_bands, draw)?;
                     return Ok(Some(Work::Full));
                 }
@@ -481,16 +480,15 @@ impl MapRenderer {
             } else {
                 let (hits, misses) = if let Some(draw) = draw.as_ref() {
                     self.tiles
-                        .render(d, q, t, &mut enc, c, Some(r), tiles::Mode::Draw, draw)?
+                        .render(d, q, t, c, Some(r), tiles::Mode::Draw(&mut enc), draw)?
                 } else {
                     let result = self.tiles.render(
                         d,
                         q,
                         t,
-                        &mut enc,
                         c,
                         Some(r),
-                        tiles::Mode::Cached,
+                        tiles::Mode::Cached(&mut enc),
                         &|_: &mut Scene, _, _, _| {},
                     )?;
                     if result.1 > 0 {
@@ -508,10 +506,18 @@ impl MapRenderer {
             if self.tiles.reusable(c, t.width(), t.height()) {
                 let (hits, misses) =
                     self.tiles
-                        .render(d, q, t, &mut enc, c, None, tiles::Mode::Draw, &draw)?;
+                        .render(d, q, t, c, None, tiles::Mode::Draw(&mut enc), &draw)?;
                 self.anchors.store(d, &mut enc, t, c);
                 q.submit([enc.finish()]);
                 return Ok(Some(Work::Tiles { hits, misses }));
+            }
+            if full::clock().is_some() {
+                let reason = self.anchors.miss_reason(c);
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "extreme full reason={reason} camera={c:?} tiles_reusable=false bands={allow_bands}"
+                );
             }
             self.submit_full(d, q, t, c, enc, allow_bands, draw)?;
             return Ok(Some(Work::Full));
