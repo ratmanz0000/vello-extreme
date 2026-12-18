@@ -496,7 +496,7 @@ impl MapRenderer {
                     }
                     result
                 };
-                if exact {
+                if exact && !self.anchors.patch(&mut enc, t, c) {
                     self.anchors.store(d, &mut enc, t, c);
                 }
                 Work::Tiles { hits, misses }

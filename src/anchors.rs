@@ -34,7 +34,53 @@ fn score(area: Rect, damage: Option<Rect>) -> u64 {
     let lost = damage.map_or(0., |r| r.intersect(area).area());
     (area.area() - lost) as u64
 }
+// Keep the wide overview through long zoom-in sequences while retaining
+// two recent detail views. Never pin an arbitrary pan at the same zoom.
+fn eviction(mut zooms: impl ExactSizeIterator<Item = f64>, incoming: f64) -> usize {
+    let Some(first) = zooms.next() else { return 0 };
+    usize::from(zooms.len() >= 2 && first < incoming && zooms.all(|z| first < z))
+}
+fn patch_bounds(r: Rect, w: u32, h: u32) -> Rect {
+    Rect::new(r.x0.floor(), r.y0.floor(), r.x1.ceil(), r.y1.ceil()).intersect(Rect::new(
+        0.,
+        0.,
+        w.into(),
+        h.into(),
+    ))
+}
+
 impl Anchors {
+    // After an exact restore the tile pass replaces only the dirty pixels.
+    // Patch the selected anchor in the same command buffer, in queue order.
+    pub(super) fn patch(&mut self, e: &mut CommandEncoder, t: &Texture, c: Camera) -> bool {
+        let Some(a) = self.list.last_mut().filter(|a| a.camera == c) else {
+            return false;
+        };
+        let Some(r) = a.dirty.take() else {
+            return false;
+        };
+        let r = patch_bounds(r, t.width(), t.height());
+        if r.area() > 0. {
+            let mut src = t.as_image_copy();
+            let mut dst = a.tex.as_image_copy();
+            src.origin = Origin3d {
+                x: r.x0 as u32,
+                y: r.y0 as u32,
+                z: 0,
+            };
+            dst.origin = src.origin;
+            e.copy_texture_to_texture(
+                src,
+                dst,
+                Extent3d {
+                    width: r.width() as u32,
+                    height: r.height() as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        true
+    }
     #[cfg(feature = "wgpu30")]
     pub fn retain_current(&mut self) {
         let old = self.list.len().saturating_sub(1);
@@ -133,7 +179,8 @@ impl Anchors {
         let tex = if let Some(i) = self.list.iter().position(|v| v.camera == c) {
             self.list.remove(i).tex
         } else if self.list.len() == self.cap {
-            self.list.remove(0).tex
+            let i = eviction(self.list.iter().map(|a| a.camera.zoom), c.zoom);
+            self.list.remove(i).tex
         } else {
             d.create_texture(&TextureDescriptor {
                 label: Some("Camera anchor"),
@@ -157,6 +204,23 @@ impl Anchors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserve_overview_only_when_two_detail_slots_remain() {
+        assert_eq!(eviction([0.43, 9., 44.].into_iter(), 188.), 1);
+        assert_eq!(eviction([0.43, 44., 188.].into_iter(), 477.), 1);
+        assert_eq!(eviction([9., 9., 9.].into_iter(), 44.), 0);
+        assert_eq!(eviction([9., 44., 188.].into_iter(), 0.43), 0);
+        assert_eq!(eviction([9., 44.].into_iter(), 188.), 0);
+    }
+
+    #[test]
+    fn anchor_patch_rounds_out_and_clips_at_texture_edges() {
+        assert_eq!(
+            patch_bounds(Rect::new(-0.2, 1.7, 3.1, 9.2), 8, 8),
+            Rect::new(0., 1., 4., 8.)
+        );
+    }
+
     #[test]
     fn exact_beats_near_and_far() {
         let view = Camera {
