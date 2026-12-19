@@ -3,10 +3,62 @@ use crate::wgpu::{
     TextureUsages,
 };
 use crate::{Camera, kurbo::Rect};
+// A translation normally changes two distant footprints. Keep those separate
+// through tile planning and the copy back into the saved zoom texture.
+#[derive(Clone, Copy)]
+pub(crate) struct Damage(Rect, Option<Rect>);
+impl From<Rect> for Damage {
+    fn from(r: Rect) -> Self {
+        Self(r, None)
+    }
+}
+impl Damage {
+    pub(crate) fn parts(self) -> impl Iterator<Item = Rect> {
+        std::iter::once(self.0).chain(self.1)
+    }
+    pub(crate) fn add(self, r: Rect) -> Self {
+        // Keep integer copy regions disjoint. Further edits can accumulate
+        // before restore. Merge conservatively instead of losing old damage.
+        if let Some(b) = self.1 {
+            if self.0.contains_rect(r) || b.contains_rect(r) {
+                return self;
+            }
+            let a = self.0.union(r);
+            let c = b.union(r);
+            let (x, y) = if a.area() - self.0.area() <= c.area() - b.area() {
+                (a, b)
+            } else {
+                (self.0, c)
+            };
+            return Damage::from(x).add(y);
+        }
+        if self.0.intersect(r).area() > 0. {
+            Self(self.0.union(r), None)
+        } else {
+            Self(self.0, Some(r))
+        }
+    }
+    fn shifted(self, v: crate::kurbo::Vec2) -> Self {
+        Self(self.0 + v, self.1.map(|r| r + v))
+    }
+}
+#[test]
+fn distant_damage_preserves_the_gap_and_accumulates_later_edits() {
+    let a = Rect::new(0., 0., 100., 100.);
+    let b = Rect::new(3000., 0., 3100., 100.);
+    let d = Damage::from(a).add(b);
+    assert_eq!(score(a.union(b), Some(d)), 290000);
+    let c = Rect::new(3010., 10., 3110., 110.);
+    let next = d.add(c);
+    for r in [a, b, c] {
+        assert!(next.parts().any(|p| p.contains_rect(r)));
+    }
+}
+
 struct Entry {
     camera: Camera,
     tex: Texture,
-    dirty: Option<Rect>,
+    dirty: Option<Damage>,
 }
 pub struct Anchors {
     list: Vec<Entry>,
@@ -15,7 +67,7 @@ pub struct Anchors {
 #[derive(Clone, Copy)]
 pub struct Region {
     pub area: Rect,
-    pub damage: Option<Rect>,
+    pub(crate) damage: Option<Damage>,
 }
 
 fn overlap(a: Camera, b: Camera, w: f64, h: f64) -> Option<Rect> {
@@ -30,8 +82,12 @@ fn overlap(a: Camera, b: Camera, w: f64, h: f64) -> Option<Rect> {
         (h + dy).min(h),
     ))
 }
-fn score(area: Rect, damage: Option<Rect>) -> u64 {
-    let lost = damage.map_or(0., |r| r.intersect(area).area());
+fn score(area: Rect, damage: Option<Damage>) -> u64 {
+    let lost = damage
+        .into_iter()
+        .flat_map(Damage::parts)
+        .map(|r| r.intersect(area).area())
+        .sum::<f64>();
     (area.area() - lost) as u64
 }
 // Keep the wide overview through long zoom-in sequences while retaining
@@ -56,28 +112,30 @@ impl Anchors {
         let Some(a) = self.list.last_mut().filter(|a| a.camera == c) else {
             return false;
         };
-        let Some(r) = a.dirty.take() else {
+        let Some(dirty) = a.dirty.take() else {
             return false;
         };
-        let r = patch_bounds(r, t.width(), t.height());
-        if r.area() > 0. {
-            let mut src = t.as_image_copy();
-            let mut dst = a.tex.as_image_copy();
-            src.origin = Origin3d {
-                x: r.x0 as u32,
-                y: r.y0 as u32,
-                z: 0,
-            };
-            dst.origin = src.origin;
-            e.copy_texture_to_texture(
-                src,
-                dst,
-                Extent3d {
-                    width: r.width() as u32,
-                    height: r.height() as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
+        for r in dirty.parts() {
+            let r = patch_bounds(r, t.width(), t.height());
+            if r.area() > 0. {
+                let mut src = t.as_image_copy();
+                let mut dst = a.tex.as_image_copy();
+                src.origin = Origin3d {
+                    x: r.x0 as u32,
+                    y: r.y0 as u32,
+                    z: 0,
+                };
+                dst.origin = src.origin;
+                e.copy_texture_to_texture(
+                    src,
+                    dst,
+                    Extent3d {
+                        width: r.width() as u32,
+                        height: r.height() as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
         true
     }
@@ -108,7 +166,8 @@ impl Anchors {
                 a.tex.height() as f64,
             ));
             if r.area() > 0. {
-                a.dirty = Some(a.dirty.map_or(r, |old| old.union(r)));
+                let r = patch_bounds(r, a.tex.width(), a.tex.height());
+                a.dirty = Some(a.dirty.map_or(Damage::from(r), |old| old.add(r)));
             }
         }
     }
@@ -137,9 +196,9 @@ impl Anchors {
             .enumerate()
             .filter_map(|(i, a)| {
                 let area = overlap(a.camera, b, t.width().into(), t.height().into())?;
-                let damage = a
-                    .dirty
-                    .map(|d| d + crate::kurbo::Vec2::new(b.x - a.camera.x, b.y - a.camera.y));
+                let damage = a.dirty.map(|d| {
+                    d.shifted(crate::kurbo::Vec2::new(b.x - a.camera.x, b.y - a.camera.y))
+                });
                 Some((i, Region { area, damage }))
             })
             .max_by_key(|(_, r)| score(r.area, r.damage))?;

@@ -245,7 +245,7 @@ impl MapRenderer {
             scene.reset();
         }
     }
-    /// Pass the union of old and new painted bounds, including strokes and effects.
+    /// Pass each old and new painted bound separately, including strokes and effects.
     /// World coordinates must follow screen axis directions before uniform zoom.
     pub fn invalidate_region(&mut self, r: kurbo::Rect) {
         self.neighborhood = None;

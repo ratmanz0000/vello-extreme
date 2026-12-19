@@ -83,6 +83,7 @@ pub struct Cache {
     limit: usize,
     age: u64,
     tiles: Vec<Tile>,
+    spare_tiles: Vec<Texture>,
     pub(super) renderer: Raster,
     pub(super) pool: Option<rayon::ThreadPool>,
 }
@@ -153,7 +154,9 @@ fn span(origin: i64, length: u32, side: i64) -> std::ops::RangeInclusive<i64> {
 // Coarse bounds for scheduling. Split partial corners only at submission.
 fn copy_area(mut dest: Rect, skip: Option<Region>) -> Option<Rect> {
     let Some(r) = skip else { return Some(dest) };
-    if r.damage.is_some_and(|a| a.intersect(dest).area() > 0.) {
+    if r.damage
+        .is_some_and(|d| d.parts().any(|a| a.intersect(dest).area() > 0.))
+    {
         return Some(dest);
     }
     let a = r.area;
@@ -194,7 +197,7 @@ fn copy_pieces(dest: Rect, skip: Option<Region>, mut emit: impl FnMut(Rect)) {
     if dest.x1 > a.x1 {
         emit(Rect::new(a.x1, a.y0, dest.x1, a.y1));
     }
-    if let Some(d) = region.damage {
+    for d in region.damage.into_iter().flat_map(|d| d.parts()) {
         let dirty = Rect::new(d.x0.floor(), d.y0.floor(), d.x1.ceil(), d.y1.ceil()).intersect(a);
         if dirty.area() > 0. {
             emit(dirty);
@@ -258,6 +261,20 @@ fn reusable(
         })
         .count();
     hits >= total - (total / 4).min(2)
+}
+
+// Spare textures count against the existing tile limit. Retain at most
+// one quarter of the slots, capped by the actual padded RGBA8 footprint.
+fn spare_limit(side: i64, limit: usize) -> usize {
+    let bytes = (side as u64 + 4).pow(2) * 4;
+    (limit / 4).min(((8u64 << 20) / bytes) as usize)
+}
+
+#[test]
+fn spare_tiles_fit_both_limits() {
+    assert_eq!(spare_limit(256, 8), 2);
+    assert_eq!(spare_limit(512, 128), 7);
+    assert_eq!(spare_limit(512, 3), 0);
 }
 
 impl Cache {
@@ -373,23 +390,30 @@ impl Cache {
             limit,
             age: 0,
             tiles: Vec::new(),
+            spare_tiles: Vec::new(),
             renderer,
             pool,
         }
     }
     pub fn clear(&mut self) {
+        self.spare_tiles.clear();
         self.tiles.clear()
     }
     pub fn damage(&mut self, r: Rect) {
         let side = self.side;
-        self.tiles.retain(|t| {
-            t.key
-                .camera(side)
-                .project(r)
-                .intersect(Rect::new(0., 0., (side + 4) as f64, (side + 4) as f64))
-                .area()
-                == 0.
-        });
+        let cap = spare_limit(side, self.limit);
+        let surface = Rect::new(0., 0., (side + 4) as f64, (side + 4) as f64);
+        for i in (0..self.tiles.len()).rev() {
+            let Some(tile) = self.tiles.get(i) else {
+                continue;
+            };
+            if tile.key.camera(side).project(r).intersect(surface).area() > 0. {
+                let stale = self.tiles.swap_remove(i);
+                if self.spare_tiles.len() < cap {
+                    self.spare_tiles.push(stale.tex);
+                }
+            }
+        }
     }
     pub(super) fn strip_coverage(
         &self,
@@ -518,7 +542,11 @@ impl Cache {
                 )?;
             }
             let recorded = crate::full::us(start);
-            let tex = if self.tiles.len() < self.limit {
+            // Same dimensions, format and queue. Render overwrites the full
+            // tile before publishing its new key, as on ordinary LRU reuse.
+            let tex = if let Some(tex) = self.spare_tiles.pop() {
+                tex
+            } else if self.tiles.len() < self.limit {
                 d.create_texture(&TextureDescriptor {
                     label: Some("Retained map tile"),
                     size: Extent3d {
@@ -576,6 +604,20 @@ impl Cache {
 mod tests {
     use super::*;
     #[test]
+    fn two_distant_patches_skip_the_middle_tile() {
+        let a = Rect::new(2., 3., 8., 9.);
+        let b = Rect::new(135., 5., 150., 15.);
+        let region = Region {
+            area: Rect::new(0., 0., 192., 64.),
+            damage: Some(crate::anchors::Damage::from(a).add(b)),
+        };
+        assert!(copy_area(Rect::new(64., 0., 128., 64.), Some(region)).is_none());
+        let mut copies = Vec::new();
+        copy_pieces(region.area, Some(region), |r| copies.push(r));
+        assert_eq!(copies, [a, b]);
+    }
+
+    #[test]
     fn strip_plan_counts_only_exposed_or_damaged_tiles() {
         let c = Camera {
             zoom: 1.,
@@ -588,7 +630,7 @@ mod tests {
         };
         let plan = |region| coverage(c, (128, 128), 64, region, |key| key.y == 0);
         assert_eq!(plan(region), (1, 1));
-        region.damage = Some(Rect::new(4., 3., 11., 6.));
+        region.damage = Some(Rect::new(4., 3., 11., 6.).into());
         assert_eq!(plan(region), (2, 1));
         region.area = Rect::new(0., 0., 128., 128.);
         assert_eq!(plan(region), (1, 0));
@@ -676,7 +718,7 @@ mod tests {
                     screen,
                     Some(Region {
                         area,
-                        damage: Some(Rect::new(60.2, 70., 61.1, 71.)),
+                        damage: Some(Rect::new(60.2, 70., 61.1, 71.).into()),
                     }),
                     |r| pieces.push(r),
                 );
@@ -708,7 +750,7 @@ mod tests {
         assert_eq!(clip(Rect::new(53., 37., 768., 768.)), Some(tile));
         let dirty = Region {
             area: tile,
-            damage: Some(Rect::new(5., 5., 6., 6.)),
+            damage: Some(Rect::new(5., 5., 6., 6.).into()),
         };
         assert_eq!(copy_area(tile, Some(dirty)), Some(tile));
     }

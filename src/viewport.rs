@@ -358,6 +358,7 @@ impl Viewport {
         };
         if let Some(free) = free {
             let pressure = under_pressure(self.pressure, free);
+            self.images.set_headroom(free, pressure);
             if pressure && !self.pressure {
                 self.renderer.compact_idle();
                 self.images.compact();
@@ -446,11 +447,39 @@ fn three_map_mips_fit_only_within_the_small_texture_budget() {
 /// (mip level, sharpened). Never share it between changed sources.
 #[derive(Default)]
 pub struct ImagePyramid {
+    // Reported process headroom is a pressure signal, not a VRAM reading.
+    headroom: Option<(u64, bool)>,
     // Only the pipeline is device-specific. Each mip supplies its own coefficients.
     matrix_pass: Option<crate::MatrixPass>,
     entries: Vec<((u32, bool), Texture)>,
 }
+// Always admit the requested mip. Keep the previous zoom when possible,
+// and drop older levels before allocating a replacement or filter scratch.
+fn mip_capacity(headroom: Option<(u64, bool)>, pixels: u64, filtered: bool) -> usize {
+    let Some((free, pressure)) = headroom else {
+        return 3;
+    };
+    if pressure {
+        return 1;
+    }
+    let bytes = pixels.saturating_mul(if filtered { 8 } else { 4 });
+    if bytes > free / 16 { 2 } else { 3 }
+}
+
+#[test]
+fn mip_residency_tracks_pressure_and_filter_scratch() {
+    let free = Some((768 << 20, false));
+    assert_eq!(mip_capacity(free, 2048 * 2048, false), 3);
+    assert_eq!(mip_capacity(free, 3072 * 3072, true), 2);
+    assert_eq!(mip_capacity(Some((300 << 20, true)), 1024, false), 1);
+    assert_eq!(mip_capacity(None, 1024, false), 3);
+}
+
 impl ImagePyramid {
+    fn set_headroom(&mut self, free: u64, pressure: bool) {
+        self.headroom = Some((free, pressure));
+    }
+
     /// Number of distinct mip and sharpening keys retained for this source.
     pub fn resident_levels(&self) -> usize {
         self.entries.len()
@@ -492,6 +521,14 @@ impl ImagePyramid {
             Some(chain) => Some(crate::MatrixPass::encode(chain)?),
             None => None,
         };
+        let cap = mip_capacity(self.headroom, count, encoded.is_some());
+        // A previously returned Texture may still be bound by a visible
+        // frame. Only release cache references, never overwrite its pixels.
+        if !self.entries.iter().any(|(k, _)| *k == key) {
+            let reserve = cap - 1;
+            self.entries
+                .drain(..self.entries.len().saturating_sub(reserve));
+        }
         let size = wgpu::Extent3d {
             width,
             height,
@@ -527,7 +564,7 @@ impl ImagePyramid {
 
         self.entries.retain(|(k, _)| *k != key);
         self.entries.push((key, texture.clone()));
-        while self.entries.len() > 3 {
+        while self.entries.len() > cap {
             self.entries.remove(0);
         }
         if self.entries.len() == 3
